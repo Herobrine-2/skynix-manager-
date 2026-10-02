@@ -19,12 +19,14 @@ contextBridge.exposeInMainWorld('electronAPI', {
   autoDetectDbFolder:         ()                => ipcRenderer.invoke('auto-detect-db-folder'),
   findDbSkinFile:             (data)            => ipcRenderer.invoke('find-db-skin-file', data),
   onCslolLog:                 (callback)        => ipcRenderer.on('cslol-log', (event, msg) => callback(msg)),
+  onLcuChampionPicked:        (callback)        => ipcRenderer.on('lcu-champion-picked', (event, data) => callback(data)),
   onLolStatusChange:          (callback)        => ipcRenderer.on('lol-status-change', (event, isRunning) => callback(isRunning)),
   updatePresence:             (state, details)  => ipcRenderer.send('update-presence', { state, details }),
+  clearPresence:              ()                => ipcRenderer.send('clear-presence'),
   discordLogin:               ()                => ipcRenderer.invoke('discord-oauth-login'),
   downloadStoreModFile:       (data)            => ipcRenderer.invoke('download-store-mod-file', data),
   exportSkinFile:             (sourcePath, defaultName) => ipcRenderer.invoke('export-skin-file', { sourcePath, defaultName }),
-  openSkyfixer:               (skinPath)        => ipcRenderer.invoke('open-skyfixer', skinPath),
+
   runSkyfixer:                (skinPath)        => ipcRenderer.invoke('run-topaz-skyfixer', skinPath),
   getSkyfixerStatus:          (skinPath)        => ipcRenderer.invoke('get-skyfixer-status', skinPath),
   onSkyfixerProgress:         (callback)        => ipcRenderer.on('skyfixer-progress', (event, data) => callback(data)),
@@ -40,5 +42,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
   onTrayStartSkins:           (callback)        => ipcRenderer.on('tray-start-skins', () => callback()),
   onTrayStopSkins:            (callback)        => ipcRenderer.on('tray-stop-skins', () => callback()),
   // ── IN-GAME OPTİMİZASYON ────────────────────────────────────────────────────
-  onInGameOptimization:       (callback)        => ipcRenderer.on('in-game-optimization', (event, isActive) => callback(isActive))
+  onInGameOptimization:       (callback)        => ipcRenderer.on('in-game-optimization', (event, isActive) => callback(isActive)),
+  // ── UYGULAMA VERİLERİNİ & APPDATA SIFIRLAMA ──────────────────────────────
+  clearAllAppData:            ()                => ipcRenderer.invoke('clear-all-app-data'),
+  // ── LOL ASİSTANI (LCU AUTO-ACCEPT / PICK / BAN) ───────────────────────────
+  setLcuAssistantConfig:      (config)          => ipcRenderer.send('set-lcu-assistant-config', config),
+  getLcuAssistantConfig:      ()                => ipcRenderer.invoke('get-lcu-assistant-config'),
+  getLcuStatus:               ()                => ipcRenderer.invoke('get-lcu-status'),
+  onLcuAssistantEvent:        (callback)        => ipcRenderer.on('lcu-assistant-event', (event, data) => callback(data))
 });

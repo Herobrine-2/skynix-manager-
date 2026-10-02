@@ -1,41 +1,35 @@
 {
   "name": "skynix-manager",
   "productName": "Skynix Manager",
-  "version": "1.0.5",
+  "version": "1.1.6",
   "description": "Skynix - League of Legends Custom Skin Manager",
   "main": "main.js",
-  "scripts": {
-    "start": "set ELECTRON_RUN_AS_NODE=&& electron .",
-    "build": "electron-builder"
-  },
   "author": "Herobrine",
   "license": "ISC",
   "type": "commonjs",
+  "scripts": {
+    "start": "electron .",
+    "build": "electron-builder --win",
+    "build:dir": "electron-builder --win --dir",
+    "dist": "electron-builder"
+  },
   "build": {
-    "appId": "com.skynix.manager",
+    "appId": "com.herobrine.skynixmanager",
     "productName": "Skynix Manager",
-    "asar": true,
-    "extraResources": [
-      {
-        "from": "./tools",
-        "to": "tools",
-        "filter": [
-          "**/*",
-          "!hashes*.txt"
-        ]
-      }
-    ],
-    "asarUnpack": [
-      "tools/**"
-    ],
-    "compression": "maximum",
     "directories": {
       "output": "dist"
     },
     "win": {
-      "target": "nsis",
-      "icon": "icon.png",
-      "requestedExecutionLevel": "asInvoker"
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "icon.ico",
+      "compression": "maximum"
     },
     "nsis": {
       "oneClick": false,
@@ -43,45 +37,62 @@
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Skynix Manager",
-      "uninstallDisplayName": "Skynix Manager Kaldır",
-      "artifactName": "Skynix-Manager-Setup-${version}.${ext}",
-      "installerHeader": "build/installerHeader.bmp",
+      "differentialPackage": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false,
       "installerSidebar": "build/installerSidebar.bmp",
       "uninstallerSidebar": "build/installerSidebar.bmp",
-      "include": "build/installer.nsh",
-      "deleteAppDataOnUninstall": false,
-      "runAfterFinish": true
+      "installerHeader": "build/installerHeader.bmp",
+      "include": "build/installer.nsh"
     },
     "files": [
-      "**/*",
-      "!Skynix Data base Skins/**",
-      "!Skynix Data base Skins.rar",
-      "!*.rar",
-      "!*.zip",
-      "!tools/hashes*.txt",
-      "!dist/**",
-      "!*.bat",
-      "!*.ps1",
-      "!*.log",
-      "!*.md",
-      "!icon.ico",
-      "!.vscode/**",
+      "main.js",
+      "preload.js",
+      "index.html",
+      "index.json",
+      "icon.ico",
+      "icon.png",
+      "lol-logo.png",
+      "package.json",
+      "tools/**/*",
+      "!tools/hashes.game3131.txt",
+      "!tools/hashes.game.txt",
+      "!tools/mod-tools3213.exe",
+      "!node.exe",
       "!userdata/**",
-      "!installed/**",
-      "!profiles/**",
       "!overlay/**",
+      "!profiles/**",
       "!Uygulamaları/**",
-      "!Manager/**"
+      "!backup*/**",
+      "!*.bak*",
+      "!dist/**",
+      "!obj/**",
+      "!resource-code/**",
+      "!leaderboard-server/**",
+      "!champion-defaults/**",
+      "!selected-overlay-mods/**",
+      "!skyfixer-backups/**",
+      "!skyfixer-config/**",
+      "!installed/**",
+      "!store-installed/**"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "tools/**",
+      "icon.ico",
+      "icon.png",
+      "node_modules/node-unrar-js/**",
+      "node_modules/adm-zip/**"
     ]
-  },
-  "devDependencies": {
-    "electron": "^43.2.0",
-    "electron-builder": "^25.1.8"
   },
   "dependencies": {
     "adm-zip": "^0.6.0",
     "discord-rpc": "^4.0.1",
     "jpeg-js": "^0.4.4",
     "node-unrar-js": "^2.0.2"
+  },
+  "devDependencies": {
+    "electron": "^34.2.0",
+    "electron-builder": "^25.1.8"
   }
 }

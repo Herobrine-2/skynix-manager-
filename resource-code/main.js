@@ -6,8 +6,16 @@ try { localSecrets = require('./secrets.local.js'); } catch (_) {}
 const fs = require('fs');
 const DiscordRPC = require('discord-rpc');
 const { exec, execFile, spawn } = require('child_process');
+
 // Windows bildirimleri uygulamayı Electron olarak değil Skynix Manager olarak
 // tanısın. Bu çağrı app.whenReady() öncesinde yapılmalıdır.
+// Hardware acceleration & GPU performance optimizations
+app.commandLine.appendSwitch('enable-gpu-rasterization');
+app.commandLine.appendSwitch('enable-zero-copy');
+app.commandLine.appendSwitch('ignore-gpu-blocklist');
+app.commandLine.appendSwitch('disable-features', 'CalculateNativeWinOcclusion');
+app.commandLine.appendSwitch('enable-features', 'CanvasOopRasterization,VaapiVideoDecoder');
+app.commandLine.appendSwitch('log-level', '3');
 app.setName('Skynix Manager');
 const singleInstanceLock = app.requestSingleInstanceLock();
 if (!singleInstanceLock) {
@@ -21,27 +29,82 @@ if (!singleInstanceLock) {
     }
   });
 }
-if (process.platform === 'win32') app.setAppUserModelId('com.skynix.manager');
-//           installed/, profiles/, userdata/ -> process.resourcesPath içi
+
+const APP_USER_MODEL_ID = 'com.herobrine.skynixmanager';
+if (process.platform === 'win32') {
+  app.setAppUserModelId(APP_USER_MODEL_ID);
+}
+
+function resolveAppIconPath() {
+  const ico = path.join(__dirname, 'icon.ico');
+  const png = path.join(__dirname, 'icon.png');
+  if (process.platform === 'win32' && fs.existsSync(ico)) return ico;
+  if (fs.existsSync(png)) return png;
+  if (fs.existsSync(ico)) return ico;
+  return null;
+}
+
+function getAppNativeIcon() {
+  const iconPath = resolveAppIconPath();
+  if (iconPath && fs.existsSync(iconPath)) {
+    try {
+      const img = nativeImage.createFromPath(iconPath);
+      if (!img.isEmpty()) return img;
+    } catch (_) {}
+  }
+  return undefined;
+}
+
 function getAppRoot() {
   return app.isPackaged ? process.resourcesPath : __dirname;
 }
 
 function getUserDataDir() {
-  return app.isPackaged ? app.getPath('userData') : __dirname;
+  return app.getPath('userData'); // Her zaman AppData kullan (dev modda da) — W: sürücüsünde rename hatası verir
+}
+
+function getManagersDir() {
+  if (app.isPackaged && process.resourcesPath) {
+    const instDir2 = path.dirname(path.dirname(process.resourcesPath));
+    const cand1 = path.join(instDir2, 'managers');
+    if (fs.existsSync(cand1)) return cand1;
+
+    const instDir1 = path.dirname(process.resourcesPath);
+    const cand2 = path.join(instDir1, 'managers');
+    if (fs.existsSync(cand2)) return cand2;
+
+    const cand3 = path.join(process.resourcesPath, 'app.asar.unpacked', 'tools');
+    if (fs.existsSync(cand3)) return cand3;
+  }
+  return path.join(__dirname, 'tools');
 }
 
 function resolveModToolsPath() {
+  const managersDir = getManagersDir();
   const candidates = [
-    path.join(getAppRoot(), 'tools', 'mod-tools.exe'),
-    path.join(getAppRoot(), 'tools', 'cslol-tools.exe'),
+    path.join(managersDir, 'mod-tools.exe'),
+    path.join(managersDir, 'cslol-tools.exe'),
     path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'mod-tools.exe'),
     path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'cslol-tools.exe'),
+    path.join(getAppRoot(), 'tools', 'mod-tools.exe'),
+    path.join(getAppRoot(), 'tools', 'cslol-tools.exe'),
     path.join(__dirname, 'tools', 'mod-tools.exe'),
     path.join(__dirname, 'tools', 'cslol-tools.exe'),
     path.join(getAppRoot(), 'mod-tools.exe')
   ];
   return candidates.find(candidate => fs.existsSync(candidate)) || candidates[0];
+}
+
+function resolvePatcherHostPath() {
+  const managersDir = getManagersDir();
+  const candidates = [
+    path.join(managersDir, 'ltk_patcher_host.exe'),
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'ltk_patcher_host.exe'),
+    path.join(getAppRoot(), 'tools', 'ltk_patcher_host.exe'),
+    path.join(__dirname, 'tools', 'ltk_patcher_host.exe'),
+    path.join(getAppRoot(), 'ltk_patcher_host.exe')
+  ];
+  return candidates.find(candidate => fs.existsSync(candidate)) || null;
 }
 
 let mainWindow;
@@ -51,37 +114,54 @@ let overlayOperationInProgress = false;
 const preparedOverlayKeyFile = path.join(getUserDataDir(), "prepared-overlay-key.txt");
 let preparedOverlayKey = (() => { try { if (fs.existsSync(preparedOverlayKeyFile)) return fs.readFileSync(preparedOverlayKeyFile, "utf8").trim(); } catch (_) {} return null; })();
 
-function cleanupLingeringToolProcesses() {
-  if (activeModProcess) return;
-  for (const name of ['mod-tools.exe', 'cslol-tools.exe']) {
-    execFile('taskkill', ['/F', '/IM', name, '/T'], { windowsHide: true }, () => {});
-  }
+async function cleanupLingeringToolProcesses() {
+  const { execFile } = require('child_process');
+  const proms = ['mod-tools.exe', 'cslol-tools.exe', 'ltk_patcher_host.exe'].map(name => {
+    return new Promise(res => {
+      execFile('taskkill', ['/F', '/IM', name, '/T'], { windowsHide: true }, () => res());
+    });
+  });
+  await Promise.all(proms);
 }
 
-function stopActiveModProcess() {
+async function stopActiveModProcess() {
   const proc = activeModProcess;
   activeModProcess = null;
-  if (!proc) return;
-  const pid = proc.pid;
-  try { proc.kill(); } catch (_) {}
-  if (process.platform === 'win32' && pid) {
-    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true }, () => {});
+  if (proc) {
+    if (proc.stdin && proc.stdin.writable) {
+      try { proc.stdin.write('stop\n'); } catch (_) {}
+    }
+    try { proc.kill(); } catch (_) {}
+    if (process.platform === 'win32' && proc.pid) {
+      const { execFile } = require('child_process');
+      await new Promise(res => {
+        execFile('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true }, () => res());
+      });
+    }
   }
+  await cleanupLingeringToolProcesses();
 }
 
-// Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ SKÃƒâ€Ã‚°N VERÃƒâ€Ã‚°TABANI OTOMATÃƒâ€Ã‚°K CACHE Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
+// ── SKİN VERİTABANI OTOMATİK CACHE ──────────────────────────────────────────
 let cachedDbFolder = null;
 let cachedIndexData = null;
 const sourceCopyCachePath = path.join(getUserDataDir(), 'source-copy-cache.json');
-function getDirectorySignature(root) {
+async function getDirectorySignature(root) {
   let count = 0; let newest = 0;
-  const walk = (dir) => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+  const walk = async (dir) => {
+    let entries;
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch (_) { return; }
+    await Promise.all(entries.map(async (entry) => {
       const full = path.join(dir, entry.name);
-      try { const stat = fs.statSync(full); newest = Math.max(newest, stat.mtimeMs); count++; if (entry.isDirectory()) walk(full); } catch (_) {}
-    }
+      try {
+        const stat = await fs.promises.stat(full);
+        newest = Math.max(newest, stat.mtimeMs);
+        count++;
+        if (entry.isDirectory()) await walk(full);
+      } catch (_) {}
+    }));
   };
-  try { walk(root); } catch (_) {}
+  try { await walk(root); } catch (_) {}
   return `${count}:${newest}`;
 }
 
@@ -104,6 +184,10 @@ function initDbFolder() {
   if (cachedDbFolder && fs.existsSync(cachedDbFolder)) return;
   const userHome = app.getPath ? app.getPath('home') : '';
   const candidates = [
+    // Yerel git repo'sundan klonlanmış veritabanı (öncelikli)
+    'W:\\Custom Skins Program\\Skynix Manager vscode\\Skin Data Base Skynix-git\\skynix-database\\Skins',
+    path.join(getAppRoot(), '..', 'Skin Data Base Skynix-git', 'skynix-database', 'Skins'),
+    path.join(__dirname, '..', 'Skin Data Base Skynix-git', 'skynix-database', 'Skins'),
     path.join(getAppRoot(), 'Skynix Data base Skins'),
     path.join(__dirname, 'Skynix Data base Skins'),
     path.join(__dirname, '..', 'Skynix Data base Skins'),
@@ -134,103 +218,245 @@ function initDbFolder() {
   if (!cachedIndexData) fetchOnlineIndexJson();
 }
 
+function refreshChampionDefaultsAfterAppUpdate() {
+  const defaultsDir = path.join(getUserDataDir(), 'champion-defaults');
+  const markerPath = path.join(getUserDataDir(), '.skynix-app-version');
+  const currentVersion = app.getVersion();
+  let previousVersion = '';
+  try { previousVersion = fs.readFileSync(markerPath, 'utf8').trim(); } catch (_) {}
+  const changed = previousVersion !== currentVersion;
+  try { fs.mkdirSync(defaultsDir, { recursive: true }); } catch (_) {}
+  if (!changed) return false;
+  try {
+    for (const entry of fs.readdirSync(defaultsDir, { withFileTypes: true })) {
+      fs.rmSync(path.join(defaultsDir, entry.name), { recursive: true, force: true });
+    }
+    console.log('[DB] App version changed; champion-defaults refreshed.');
+  } catch (err) { console.warn('[DB] champion-defaults cleanup failed:', err.message); }
+  try { fs.writeFileSync(markerPath, currentVersion, 'utf8'); } catch (_) {}
+  return true;
+}
 // AUTO-DOWNLOADER
 const GITHUB_RELEASE_DOWNLOAD_URLS = [
-  'https://github.com/Herobrine-2/skynix-database/releases/download/1.0.3',
-  'https://github.com/Herobrine-2/skynix-database/releases/latest/download'
+  'https://github.com/Herobrine-2/skynix-database/releases/latest/download',
+  'https://github.com/Herobrine-2/skynix-database/releases/download/1.0.3'
 ];
+
+// Hash dosyasi icin minimum gecerli boyutlar (bunun altindaysa yeniden indir)
+const REQUIRED_FILE_MIN_SIZES = {
+  'hashes.game.txt': 150 * 1024 * 1024,
+  'hashes.game3131.txt': 150 * 1024 * 1024,
+};
 
 async function checkAndDownloadRequiredTools(onProgress) {
   const toolsDir = path.join(getAppRoot(), 'tools');
   if (!fs.existsSync(toolsDir)) fs.mkdirSync(toolsDir, { recursive: true });
 
-  const requiredFiles = [
-    { name: 'hashes.game.txt', relPath: 'tools/hashes.game.txt' },
-    { name: 'hashes.game3131.txt', relPath: 'tools/hashes.game3131.txt' },
-    { name: 'hashes.shaders.txt', relPath: 'tools/hashes.shaders.txt' },
-    { name: 'manifests.json', relPath: 'tools/manifests.json' }
+  const BASE_URLS = [
+    'https://github.com/Herobrine-2/skynix-database/releases/latest/download',
+    'https://github.com/Herobrine-2/skynix-database/releases/download/1.0.3'
   ];
 
-  for (const file of requiredFiles) {
-    const localPath = path.join(getAppRoot(), file.relPath);
-    if (!fs.existsSync(localPath) || fs.statSync(localPath).size === 0) {
-      console.log('[AutoDownloader] Eksik dosya: ' + file.name);
-      if (onProgress) onProgress('Indiriliyor: ' + file.name + '...');
-      let downloaded = false;
-      for (const baseUrl of GITHUB_RELEASE_DOWNLOAD_URLS) {
-        if (downloaded) break;
-        try {
-          const res = await fetch(baseUrl + '/' + file.name);
-          if (res.ok) {
-            const buffer = await res.arrayBuffer();
-            fs.writeFileSync(localPath, Buffer.from(buffer));
-            console.log('[AutoDownloader] ' + file.name + ' basariyla indirildi.');
-            downloaded = true;
-          }
-        } catch (err) {
-          console.warn('[AutoDownloader] Fetch hatasi:', err.message);
-        }
-      }
-      if (!downloaded) {
-        console.error('[AutoDownloader] ' + file.name + ' indirilemedi.');
-        if (onProgress) onProgress('HATA: ' + file.name + ' indirilemedi.');
-      }
+  // Sadece SkyFixer'a özel büyük dosyalar — enjektör araçları buraya dahil değil
+  const requiredFiles = [
+    { name: 'skyfixer-engine-next.exe', minSize: 10 * 1024 * 1024 },
+    { name: 'hashes.game.txt',         minSize: 50 * 1024 * 1024 },
+    { name: 'hashes.game3131.txt',     minSize: 50 * 1024 * 1024 },
+    { name: 'hashes.shaders.txt',      minSize: 0 },
+    { name: 'manifests.json',          minSize: 0 },
+  ];
+
+  const toDownload = requiredFiles.filter(f => {
+    const full = path.join(toolsDir, f.name);
+    return !fs.existsSync(full) || fs.statSync(full).size < f.minSize;
+  });
+
+  if (!toDownload.length) return Promise.resolve();
+
+  const downloadFile = (name, dest) => new Promise((resolve, reject) => {
+    const tryList = [...BASE_URLS];
+    const attempt = () => {
+      if (!tryList.length) return reject(new Error(`İndirme başarısız: ${name}`));
+      const url = `${tryList.shift()}/${name}`;
+      const follow = (u) => {
+        const mod = require(u.startsWith('https') ? 'https' : 'http');
+        mod.get(u, (res) => {
+          if (res.statusCode === 301 || res.statusCode === 302) return follow(res.headers.location);
+          if (res.statusCode !== 200) { res.resume(); return attempt(); }
+          const tmp = dest + '.tmp';
+          const out = fs.createWriteStream(tmp);
+          res.pipe(out);
+          out.on('finish', () => out.close(() => { try { fs.renameSync(tmp, dest); } catch (_) {} resolve(); }));
+          out.on('error', attempt);
+        }).on('error', attempt);
+      };
+      follow(url);
+    };
+    attempt();
+  });
+
+  return (async () => {
+    for (let i = 0; i < toDownload.length; i++) {
+      const f = toDownload[i];
+      const dest = path.join(toolsDir, f.name);
+      onProgress?.(`${f.name} indiriliyor... (${i + 1}/${toDownload.length})`);
+      try { await downloadFile(f.name, dest); }
+      catch (err) { console.warn(`[Tools] Atlandı (${f.name}):`, err.message); }
     }
-  }
+  })();
 }
 
-// Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ LOL GAME KLASÖRÜNÜ AKILLI TESPÃƒâ€Ã‚°T EDÃƒâ€Ã‚°CÃƒâ€Ã‚°
+// ── LOL GAME KLASÖRÜNÜ AKILLI TESPİT EDİCİ ─────────────────────────────────
+function getLolInstallationPath() {
+  // 1. Riot Client Metadata YAML (En kesin ve resmi kaynak)
+  try {
+    const yamlPath = 'C:\\ProgramData\\Riot Games\\Metadata\\league_of_legends.live\\league_of_legends.live.product_settings.yaml';
+    if (fs.existsSync(yamlPath)) {
+      const content = fs.readFileSync(yamlPath, 'utf8');
+      const match = content.match(/product_install_full_path:\s*["']?([^"'\r\n]+)["']?/i);
+      if (match && match[1]) {
+        const root = match[1].trim().replace(/\//g, '\\');
+        const clientExe = path.join(root, 'LeagueClient.exe');
+        if (fs.existsSync(clientExe)) return clientExe;
+        if (fs.existsSync(root)) return root;
+      }
+    }
+  } catch (_) {}
+
+  // 2. RiotClientInstalls.json
+  try {
+    const jsonPath = 'C:\\ProgramData\\Riot Games\\RiotClientInstalls.json';
+    if (fs.existsSync(jsonPath)) {
+      const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      if (data.associated_client) {
+        for (const [gameRoot] of Object.entries(data.associated_client)) {
+          if (gameRoot.toLowerCase().includes('league of legends')) {
+            const root = gameRoot.trim().replace(/\//g, '\\');
+            const clientExe = path.join(root, 'LeagueClient.exe');
+            if (fs.existsSync(clientExe)) return clientExe;
+            if (fs.existsSync(root)) return root;
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  // 3. Tüm olası sürücüleri tara
+  const drives = ['C', 'D', 'E', 'F', 'G', 'W', 'H', 'X', 'Z'];
+  for (const d of drives) {
+    const candidates = [
+      `${d}:\\Riot Games\\League of Legends\\LeagueClient.exe`,
+      `${d}:\\Games\\Riot Games\\League of Legends\\LeagueClient.exe`,
+      `${d}:\\League of Legends\\LeagueClient.exe`,
+      `${d}:\\Games\\League of Legends\\LeagueClient.exe`
+    ];
+    for (const cp of candidates) {
+      if (fs.existsSync(cp)) return cp;
+    }
+  }
+  return null;
+}
+
+function verifyGameFolder(dir) {
+  if (!dir || !fs.existsSync(dir)) return null;
+  try {
+    const stat = fs.statSync(dir);
+    if (!stat.isDirectory()) dir = path.dirname(dir);
+    
+    // Doğrudan bu klasörde League of Legends.exe var mı?
+    if (fs.existsSync(path.join(dir, 'League of Legends.exe'))) return dir;
+    // Alt klasörde Game/League of Legends.exe var mı?
+    const subGame = path.join(dir, 'Game');
+    if (fs.existsSync(path.join(subGame, 'League of Legends.exe'))) return subGame;
+    // Bir üst klasörün Game/'inde var mı?
+    const parentGame = path.join(path.dirname(dir), 'Game');
+    if (fs.existsSync(path.join(parentGame, 'League of Legends.exe'))) return parentGame;
+    // DATA/FINAL kontrolü
+    if (fs.existsSync(path.join(dir, 'DATA', 'FINAL'))) return dir;
+  } catch (_) {}
+  return null;
+}
+
 function findGameDir(lolExePath) {
   if (lolExePath) {
-    let p = lolExePath.trim();
-    let dir = fs.existsSync(p) && fs.statSync(p).isDirectory() ? p : path.dirname(p);
-    if (path.basename(dir).toLowerCase() === 'game') return dir;
-    const gameSub = path.join(dir, 'Game');
-    if (fs.existsSync(path.join(gameSub, 'League of Legends.exe')) || fs.existsSync(gameSub)) return gameSub;
-    const parentDir = path.dirname(dir);
-    const parentGameSub = path.join(parentDir, 'Game');
-    if (fs.existsSync(path.join(parentGameSub, 'League of Legends.exe')) || fs.existsSync(parentGameSub)) return parentGameSub;
-    if (fs.existsSync(path.join(dir, 'League of Legends.exe'))) return dir;
+    const p = String(lolExePath).trim().replace(/^["']|["']$/g, '');
+    const verified = verifyGameFolder(p);
+    if (verified) return verified;
   }
-  const defaults = [
-    'C:\\Riot Games\\League of Legends\\Game',
-    'D:\\Riot Games\\League of Legends\\Game',
-    'E:\\Riot Games\\League of Legends\\Game',
-    'W:\\Riot Games\\League of Legends\\Game',
-  ];
-  for (const d of defaults) {
-    if (fs.existsSync(path.join(d, 'League of Legends.exe')) || fs.existsSync(d)) return d;
+
+  // Otomatik tespit et
+  const detected = getLolInstallationPath();
+  if (detected) {
+    const verified = verifyGameFolder(detected);
+    if (verified) return verified;
   }
+
+  // Varsayılan sürücüleri tara
+  const drives = ['C', 'D', 'E', 'F', 'G', 'W', 'H', 'X', 'Z'];
+  for (const d of drives) {
+    const candidateDirs = [
+      `${d}:\\Riot Games\\League of Legends\\Game`,
+      `${d}:\\Games\\Riot Games\\League of Legends\\Game`,
+      `${d}:\\League of Legends\\Game`,
+      `${d}:\\Games\\League of Legends\\Game`
+    ];
+    for (const cd of candidateDirs) {
+      if (fs.existsSync(path.join(cd, 'League of Legends.exe'))) return cd;
+    }
+  }
+
   return 'C:\\Riot Games\\League of Legends\\Game';
 }
 
+function showAndFocusMainWindow() {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      if (!mainWindow.isVisible()) mainWindow.show();
+      mainWindow.focus();
+    } else {
+      createWindow();
+    }
+  } catch (err) {
+    console.warn('[Window] Restore error:', err.message);
+    try { createWindow(); } catch (_) {}
+  }
+}
+
 function createWindow() {
-  const iconPath = fs.existsSync(path.join(__dirname, 'icon.png'))
-    ? path.join(__dirname, 'icon.png')
-    : null;
+  const iconFile = resolveAppIconPath();
+  const nativeIcon = getAppNativeIcon();
 
   mainWindow = new BrowserWindow({
     width: 1080,
     height: 740,
     frame: false,
-    icon: iconPath || undefined,
+    icon: nativeIcon || iconFile || undefined,
     backgroundColor: '#05070b',
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       nodeIntegration: false,
       contextIsolation: true,
-      webSecurity: false
+      webSecurity: false,
+      backgroundThrottling: true,
+      spellcheck: false
     }
   });
-  // Windows görev çubuğunun Electron kimliğine dönmesini engellemek için
-  // pencere ikonunu ve AppUserModelId bilgisini açıkça eşleştir.
-  if (iconPath) {
+
+  if (nativeIcon) {
     try {
-      mainWindow.setIcon(nativeImage.createFromPath(iconPath));
+      mainWindow.setIcon(nativeIcon);
+    } catch (_) {}
+  }
+
+  // Windows görev çubuğunun Electron varsayılanına düşmesini engellemek için
+  // pencere ikonunu ve AppUserModelId bilgisini açıkça eşleştir.
+  if (process.platform === 'win32') {
+    try {
       if (typeof mainWindow.setAppDetails === 'function') {
         mainWindow.setAppDetails({
-          appId: 'com.skynix.manager',
-          appIconPath: iconPath,
+          appId: APP_USER_MODEL_ID,
+          appIconPath: app.isPackaged ? process.execPath : (iconFile || process.execPath),
           appIconIndex: 0,
           relaunchDisplayName: 'Skynix Manager',
           relaunchCommand: process.execPath
@@ -249,6 +475,18 @@ function createWindow() {
     }
     return { action: 'allow' };
   });  mainWindow.setMenu(null);
+  mainWindow.on('close', (event) => {
+    if (!isQuittingApp) {
+      event.preventDefault();
+      mainWindow.hide();
+      return false;
+    }
+  });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+
   mainWindow.loadFile('index.html');
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
@@ -304,8 +542,27 @@ function updateDiscordPresence(state, details) {
   }
 }
 
+function clearDiscordPresence() {
+  if (!rpc) return;
+  try {
+    if (typeof rpc.clearActivity === 'function') {
+      rpc.clearActivity().catch(e => console.error('Discord RPC clearActivity failed:', e.message));
+    }
+  } catch (err) {
+    console.error('Discord RPC clear presence failed:', err.message);
+  }
+}
+
 ipcMain.on('update-presence', (event, data) => {
-  updateDiscordPresence(data.state, data.details);
+  if (!data || data.disabled || data.clear) {
+    clearDiscordPresence();
+  } else {
+    updateDiscordPresence(data.state, data.details);
+  }
+});
+
+ipcMain.on('clear-presence', () => {
+  clearDiscordPresence();
 });
 
 // Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ DISCORD OAUTH2 GÃƒâ€Ã‚°RÃƒâ€Ã‚°Ãƒâ€¦Ã‚ AKIÃƒâ€¦Ã‚I Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
@@ -349,6 +606,20 @@ function discordApiRequest(url, options = {}) {
     if (body) req.write(body);
     req.end();
   });
+}
+
+async function wakeUpAuthServer() {
+  // Render ucretsiz plan: 15 dakika hareketsizlikte uyuyakalir, oyandir.
+  const wakeUrl = DISCORD_AUTH_SERVER_URL + '/health';
+  const deadline = Date.now() + 60000;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(wakeUrl, { cache: 'no-store' });
+      if (res.status < 500) return true;
+    } catch (_) {}
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  return false;
 }
 
 async function loginViaRemoteAuth() {
@@ -447,7 +718,8 @@ ipcMain.handle('discord-oauth-login', async () => {
         if (!memberRes.ok) {
           return resolve({
             success: false,
-            error: `Skynix Discord sunucusunun üyesi deÃƒâ€Ã…¸ilsin!\ndiscord.gg/2cTNwPWTeE adresinden sunucuya katÃƒâ€Ã‚±l ve Üye rolünü al.`
+            error: `Skynix Discord sunucusunun üyesi deÃƒâ€Ã…¸ilsin!
+discord.gg/2cTNwPWTeE adresinden sunucuya katÃƒâ€Ã‚±l ve Üye rolünü al.`
           });
         }
 
@@ -474,7 +746,8 @@ ipcMain.handle('discord-oauth-login', async () => {
         if (!hasMemberRole) {
           return resolve({
             success: false,
-            error: `Sunucu üyesisin ama henüz Üye rolünü almamÃƒâ€Ã‚±Ãƒâ€¦Ã…¸sÃƒâ€Ã‚±n!\nSunucu kurallarÃƒâ€Ã‚±nÃƒâ€Ã‚± kabul ederek Üye rolünü al.`
+            error: `Sunucu üyesisin ama henüz Üye rolünü almamÃƒâ€Ã‚±Ãƒâ€¦Ã…¸sÃƒâ€Ã‚±n!
+Sunucu kurallarÃƒâ€Ã‚±nÃƒâ€Ã‚± kabul ederek Üye rolünü al.`
           });
         }
 
@@ -539,13 +812,7 @@ function showSystemNotification(title, body) {
         icon: icon || undefined,
         silent: false
       });
-      notif.on('click', () => {
-        if (mainWindow) {
-          if (mainWindow.isMinimized()) mainWindow.restore();
-          mainWindow.show();
-          mainWindow.focus();
-        }
-      });
+      notif.on('click', () => { showAndFocusMainWindow(); });
       notif.show();
     }
   } catch (err) {
@@ -558,15 +825,7 @@ function updateTrayMenu() {
   const isTr = app.getLocale().toLowerCase().startsWith('tr');
   const contextMenu = Menu.buildFromTemplate([
     {
-      label: isTr ? 'Skynix Manager Ac' : 'Open Skynix Manager',
-      click: () => {
-        if (mainWindow) {
-          if (mainWindow.isMinimized()) mainWindow.restore();
-          mainWindow.show();
-          mainWindow.focus();
-        }
-      }
-    },
+      label: isTr ? 'Skynix Manager Aç' : 'Open Skynix Manager', click: () => { showAndFocusMainWindow(); } },
     { type: 'separator' },
     {
       label: isSkinsRunning
@@ -616,13 +875,7 @@ function createTray() {
   try {
     tray = new Tray(iconPath);
     updateTrayMenu();
-    tray.on('double-click', () => {
-      if (mainWindow) {
-        if (mainWindow.isMinimized()) mainWindow.restore();
-        mainWindow.show();
-        mainWindow.focus();
-      }
-    });
+    tray.on('double-click', () => { showAndFocusMainWindow(); });
   } catch (err) {
     console.warn('[Tray] Tepsi hatasi:', err.message);
   }
@@ -633,10 +886,12 @@ app.whenReady().then(async () => {
   // Şampiyon kütüphanesinden gelen varsayılan paketler için ayrı alan.
   // Böylece normal installed/ klasörüyle karışmaz ve cache temizliği bunu da
   // güvenli biçimde silebilir.
-  try {
-    fs.mkdirSync(path.join(getUserDataDir(), 'champion-defaults'), { recursive: true });
-  } catch (_) {}
+  const databaseChanged = refreshChampionDefaultsAfterAppUpdate();
   initDbFolder();
+  if (databaseChanged) {
+    cachedIndexData = null;
+    fetchOnlineIndexJson().catch(() => {});
+  }
   initDiscordRPC();
   createWindow();
   createTray();
@@ -648,26 +903,40 @@ app.on('window-all-closed', () => {
 });
 
 // Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ GERÇEK ZAMANLI LOL DURUMU KONTROLU VE IN-GAME OPTÃƒâ€Ã‚°MÃƒâ€Ã‚°ZASYON Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
+let isLeagueClientRunning = false;
+let isProcessCheckRunning = false;
+
+function scheduleNextProcessCheck() {
+  const delay = isGameActive ? 3000 : (isLeagueClientRunning ? 1800 : 3500);
+  setTimeout(checkLolProcessStatus, delay);
+}
+
 function checkLolProcessStatus() {
-  execFile('tasklist', ['/FO', 'CSV', '/NH'], { windowsHide: true }, (err, stdout) => {
-    if (err || !stdout) return;
+  if (isProcessCheckRunning) return;
+  isProcessCheckRunning = true;
+  execFile('tasklist', ['/FI', 'IMAGENAME eq League*', '/FO', 'CSV', '/NH'], { windowsHide: true }, (err, stdout) => {
+    isProcessCheckRunning = false;
+    if (err || !stdout) {
+      scheduleNextProcessCheck();
+      return;
+    }
     const lowerOut = String(stdout).toLowerCase();
-    const isActualMatchRunning = lowerOut.includes('"league of legends.exe"') || lowerOut.includes('"lol.exe"');
-    const isClientRunning = lowerOut.includes('"leagueclient.exe"') || lowerOut.includes('"leagueclientux.exe"');
+    const isActualMatchRunning = lowerOut.includes('league of legends.exe') || lowerOut.includes('lol.exe');
+    isLeagueClientRunning = lowerOut.includes('leagueclient.exe') || lowerOut.includes('leagueclientux.exe');
 
     if (isActualMatchRunning !== isGameActive) {
       isGameActive = isActualMatchRunning;
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('in-game-optimization', isActualMatchRunning);
         if (isActualMatchRunning) {
-          // LoL maçı başladığında (lol.exe veya League of Legends.exe) pencereyi tepsiye gizle
+          // LoL maci basladiginda pencereyi tepsiye gizle ve arka plan kisitlamasini ac
           autoHiddenForGame = true;
           if (mainWindow.webContents && mainWindow.webContents.setBackgroundThrottling) {
             mainWindow.webContents.setBackgroundThrottling(true);
           }
           mainWindow.hide();
         } else {
-          // LoL maçı bittiğinde (lol.exe kapandığında) pencereyi tepsiden aç, full screen / maximize yap ve öne getir
+          // LoL maci bittiginde pencereyi tepsiden ac
           autoHiddenForGame = false;
           if (mainWindow.webContents && mainWindow.webContents.setBackgroundThrottling) {
             mainWindow.webContents.setBackgroundThrottling(false);
@@ -685,7 +954,8 @@ function checkLolProcessStatus() {
         }
       }
     }
-    sendLolStatus(isActualMatchRunning || isClientRunning);
+    sendLolStatus(isActualMatchRunning || isLeagueClientRunning);
+    scheduleNextProcessCheck();
   });
 }
 
@@ -695,7 +965,15 @@ let lastPickedChampionId = null;
 let currentLcuCredentials = null;
 const insecureHttpsAgent = new https.Agent({ rejectUnauthorized: false });
 
+let cachedLockfilePath = null;
 function findLcuLockfile() {
+  if (cachedLockfilePath) {
+    try {
+      if (fs.existsSync(cachedLockfilePath)) return cachedLockfilePath;
+    } catch (_) {}
+    cachedLockfilePath = null;
+  }
+  if (!isLeagueClientRunning) return null;
   const candidateDirs = [
     'C:\\Riot Games\\League of Legends',
     'D:\\Riot Games\\League of Legends',
@@ -706,15 +984,32 @@ function findLcuLockfile() {
   for (const dir of candidateDirs) {
     try {
       const lf = path.join(dir, 'lockfile');
-      if (fs.existsSync(lf)) return lf;
+      if (fs.existsSync(lf)) {
+        cachedLockfilePath = lf;
+        return lf;
+      }
     } catch (_) {}
   }
   return null;
 }
 
+let cachedLcuCreds = null;
+let lastCredsReadTime = 0;
+
 function readLcuCredentials() {
+  if (!isLeagueClientRunning) {
+    cachedLcuCreds = null;
+    return null;
+  }
+  const now = Date.now();
+  if (cachedLcuCreds && (now - lastCredsReadTime < 10000)) {
+    return cachedLcuCreds;
+  }
   const lf = findLcuLockfile();
-  if (!lf) return null;
+  if (!lf) {
+    cachedLcuCreds = null;
+    return null;
+  }
   try {
     const fd = fs.openSync(lf, 'r');
     const buffer = Buffer.alloc(512);
@@ -723,18 +1018,98 @@ function readLcuCredentials() {
     const content = buffer.toString('utf8', 0, bytesRead);
     const parts = content.split(':');
     if (parts.length >= 5) {
-      return {
+      cachedLcuCreds = {
         port: parseInt(parts[2], 10),
         password: parts[3],
         authHeader: 'Basic ' + Buffer.from('riot:' + parts[3]).toString('base64')
       };
+      lastCredsReadTime = now;
+      return cachedLcuCreds;
     }
-  } catch (_) {}
+  } catch (_) {
+    cachedLcuCreds = null;
+  }
   return null;
 }
 
+// ── LOL ASİSTANI (LCU ENGINE: OTO KABUL, OTO PICK, OTO BAN) ──────────────────
+let lcuAssistantConfig = {
+  autoAccept: false,
+  autoPick: false,
+  pickChampId: 0,
+  pickChampName: '',
+  autoBan: false,
+  banChampId: 0,
+  banChampName: ''
+};
+
+ipcMain.on('set-lcu-assistant-config', (event, config) => {
+  lcuAssistantConfig = { ...lcuAssistantConfig, ...config };
+});
+
+ipcMain.handle('get-lcu-assistant-config', async () => lcuAssistantConfig);
+
+ipcMain.handle('get-lcu-status', async () => {
+  const creds = readLcuCredentials();
+  return { connected: !!(creds && creds.port), port: creds ? creds.port : null };
+});
+
+let lastReadyCheckAccepted = false;
+function checkReadyCheck() {
+  if (!isLeagueClientRunning || !lcuAssistantConfig.autoAccept) {
+    lastReadyCheckAccepted = false;
+    return;
+  }
+  const creds = readLcuCredentials();
+  if (!creds || !creds.port) return;
+
+  const options = {
+    hostname: '127.0.0.1',
+    port: creds.port,
+    path: '/lol-matchmaking/v1/ready-check',
+    method: 'GET',
+    headers: { 'Authorization': creds.authHeader },
+    agent: insecureHttpsAgent,
+    timeout: 1200
+  };
+
+  const req = https.request(options, (res) => {
+    if (res.statusCode !== 200) return;
+    let rawData = '';
+    res.on('data', (chunk) => { rawData += chunk; });
+    res.on('end', () => {
+      try {
+        const rc = JSON.parse(rawData);
+        if (rc.state === 'InProgress' && rc.playerResponse !== 'Accepted' && !lastReadyCheckAccepted) {
+          lastReadyCheckAccepted = true;
+          const acceptReq = https.request({
+            hostname: '127.0.0.1',
+            port: creds.port,
+            path: '/lol-matchmaking/v1/ready-check/accept',
+            method: 'POST',
+            headers: { 'Authorization': creds.authHeader, 'Content-Length': 0 },
+            agent: insecureHttpsAgent,
+            timeout: 1500
+          }, (acceptRes) => {
+            console.log('[LCU Assistant] Maç otomatik kabul edildi! Status:', acceptRes.statusCode);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('lcu-assistant-event', { type: 'match-accepted', timestamp: Date.now() });
+            }
+          });
+          acceptReq.on('error', () => {});
+          acceptReq.end();
+        } else if (rc.state !== 'InProgress') {
+          lastReadyCheckAccepted = false;
+        }
+      } catch (_) {}
+    });
+  });
+  req.on('error', () => {});
+  req.end();
+}
+
 function checkChampSelect() {
-  if (isGameActive) return;
+  if (!isLeagueClientRunning) return;
   const creds = readLcuCredentials();
   if (!creds || !creds.port) return;
 
@@ -756,8 +1131,80 @@ function checkChampSelect() {
       try {
         const session = JSON.parse(rawData);
         const localCellId = session.localPlayerCellId;
-        // Sadece şampiyon KİLİTLENDİĞİNDE (completed === true veya myTeam'de kilitli şampiyon) tetikle!
-        // Önizleme / fareyle üzerine gelip gösterme durumlarını (hover / intent) yoksay.
+
+        // 1. AUTO-BAN KONTROLÜ
+        if (lcuAssistantConfig.autoBan && lcuAssistantConfig.banChampId > 0 && Array.isArray(session.actions)) {
+          for (const group of session.actions) {
+            for (const action of group) {
+              if (action.actorCellId === localCellId && action.type === 'ban' && action.isInProgress && !action.completed) {
+                const patchData = JSON.stringify({ championId: parseInt(lcuAssistantConfig.banChampId, 10), completed: true });
+                const banReq = https.request({
+                  hostname: '127.0.0.1',
+                  port: creds.port,
+                  path: '/lol-champ-select/v1/session/actions/' + action.id,
+                  method: 'PATCH',
+                  headers: {
+                    'Authorization': creds.authHeader,
+                    'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(patchData)
+                  },
+                  agent: insecureHttpsAgent,
+                  timeout: 1500
+                }, (res) => {
+                  console.log('[LCU Assistant] Otomatik Ban gönderildi! Status:', res.statusCode);
+                  if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('lcu-assistant-event', { 
+                      type: 'champ-banned', 
+                      championId: lcuAssistantConfig.banChampId, 
+                      championName: lcuAssistantConfig.banChampName 
+                    });
+                  }
+                });
+                banReq.on('error', () => {});
+                banReq.write(patchData);
+                banReq.end();
+              }
+            }
+          }
+        }
+
+        // 2. AUTO-PICK KONTROLÜ
+        if (lcuAssistantConfig.autoPick && lcuAssistantConfig.pickChampId > 0 && Array.isArray(session.actions)) {
+          for (const group of session.actions) {
+            for (const action of group) {
+              if (action.actorCellId === localCellId && action.type === 'pick' && action.isInProgress && !action.completed) {
+                const patchData = JSON.stringify({ championId: parseInt(lcuAssistantConfig.pickChampId, 10), completed: true });
+                const pickReq = https.request({
+                  hostname: '127.0.0.1',
+                  port: creds.port,
+                  path: '/lol-champ-select/v1/session/actions/' + action.id,
+                  method: 'PATCH',
+                  headers: {
+                    'Authorization': creds.authHeader,
+                    'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(patchData)
+                  },
+                  agent: insecureHttpsAgent,
+                  timeout: 1500
+                }, (res) => {
+                  console.log('[LCU Assistant] Otomatik Seçim kilitlendi! Status:', res.statusCode);
+                  if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('lcu-assistant-event', { 
+                      type: 'champ-picked', 
+                      championId: lcuAssistantConfig.pickChampId, 
+                      championName: lcuAssistantConfig.pickChampName 
+                    });
+                  }
+                });
+                pickReq.on('error', () => {});
+                pickReq.write(patchData);
+                pickReq.end();
+              }
+            }
+          }
+        }
+
+        // 3. MEVCUT ŞAMPİYON KİLİTLENME DİNLEYİCİSİ
         let isLockedIn = false;
 
         if (Array.isArray(session.actions)) {
@@ -773,10 +1220,8 @@ function checkChampSelect() {
           }
         }
 
-        // ARAM, Blind Pick veya actions tamamlanmış durumlar için myTeam kontrolü
         if (!isLockedIn && Array.isArray(session.myTeam)) {
           const me = session.myTeam.find(p => p.cellId === localCellId);
-          // Eğer me.championId varsa ve actions içinde devam eden bir pick yoksa kilitlenmiş kabul et
           if (me && me.championId > 0) {
             const hasActivePickAction = Array.isArray(session.actions) && session.actions.some(group => 
               group.some(action => action.actorCellId === localCellId && action.type === 'pick' && !action.completed)
@@ -790,12 +1235,11 @@ function checkChampSelect() {
 
         if (isLockedIn && myChampionId > 0 && myChampionId !== lastPickedChampionId) {
           lastPickedChampionId = myChampionId;
-          console.log(`[LCU] Şampiyon Kilitlendi / Seçim Onaylandı (ID: ${myChampionId})`);
+          console.log('[LCU] Şampiyon Kilitlendi / Seçim Onaylandı (ID: ' + myChampionId + ')');
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.send('lcu-champion-picked', { championId: myChampionId });
           }
         } else if (!session.myTeam || session.myTeam.length === 0) {
-          // Lobi bittiğinde veya seçimden çıkıldığında sıfırla
           lastPickedChampionId = null;
         }
       } catch (_) {}
@@ -805,7 +1249,9 @@ function checkChampSelect() {
   req.end();
 }
 
-setInterval(checkChampSelect, 1500);
+setInterval(checkChampSelect, 1000);
+setInterval(checkReadyCheck, 1000);
+
 function sendLolStatus(isRunning) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('lol-status-change', isRunning);
@@ -813,9 +1259,9 @@ function sendLolStatus(isRunning) {
 }
 
 setTimeout(checkLolProcessStatus, 250);
-setInterval(checkLolProcessStatus, 1000);
+// adaptive timer active
 
-// Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ PENCERE EYLEMLERÃƒâ€Ã‚° (X Ãƒ¢Ã¢â‚¬ ’ TRAY'E GÃƒâ€Ã‚°ZLE) Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
+// ── PENCERE EYLEMLERİ (X ➔ TRAY'E GİZLE) ──────────────────────────
 ipcMain.on('window-action', (event, action) => {
   if (!mainWindow) return;
   if (action === 'minimize') mainWindow.minimize();
@@ -836,8 +1282,7 @@ ipcMain.on('show-skin-started-notification', (event, customLang) => {
   );
 });
 
-
-// Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ LOL EXE SEÃƒÆ’Ã¢â‚¬¡Ãƒâ€Ã‚°CÃƒâ€Ã‚° Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
+// ── LOL EXE SEÇİCİ ───────────────────────────────────────────────
 ipcMain.handle('select-lol-exe', async () => {
   const result = await dialog.showOpenDialog(mainWindow, {
     properties: ['openFile'],
@@ -1003,155 +1448,88 @@ ipcMain.handle('export-skin-file', async (event, { sourcePath, defaultName }) =>
     console.error('[ExportSkin] Hata:', err.message);
     return { success: false, message: err.message };
   }
-});
-
-// Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ SKYFIXER / TOPAZ MOD FIXER INTEGRATION Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
-ipcMain.handle('open-skyfixer', async (event, skinPath) => {
-  try {
-    if (!skinPath || typeof skinPath !== 'string' || !fs.existsSync(skinPath)) {
-      return { ok: false, error: 'Skin klasörü bulunamadÃƒâ€Ã‚±.' };
-    }
-    const candidates = [
-      'W:\\Custom Skins Program\\cslol-go',
-      path.join(getAppRoot(), 'cslol-go'),
-      path.join(getAppRoot(), 'tools', 'cslol-go')
-    ];
-    const root = candidates.find(p => fs.existsSync(path.join(p, 'ModLoader.exe')));
-    if (!root) return { ok: false, error: 'cslol-go / ModLoader.exe bulunamadÃƒâ€Ã‚±.' };
-    const targetRoot = path.join(root, 'installed');
-    fs.mkdirSync(targetRoot, { recursive: true });
-    const name = path.basename(skinPath).replace(/\.(fantome|zip|rar|7z|raw)$/i, '').trim();
-    const target = path.join(targetRoot, name);
-    if (path.resolve(skinPath) !== path.resolve(target)) {
-      fs.rmSync(target, { recursive: true, force: true });
-      fs.cpSync(skinPath, target, { recursive: true });
-    }
-    const child = spawn(path.join(root, 'ModLoader.exe'), [], { cwd: root, detached: true, windowsHide: false, stdio: 'ignore' });
-    child.unref();
-    return { ok: true, path: target, message: 'Skyfixer açıldı. ModLoader içinden Skyfixer düğmesine basabilirsin.' };
-  } catch (error) {
-    console.error('[Skyfixer] Başlatma hatasÃƒâ€Ã‚±:', error);
-    return { ok: false, error: error.message };
-  }
-});
-
-function resolveWadExtractPath() {
+});function resolveRuntimeHashPath() {
+  // hashes.game.bin oncelikli (daha buyuk/guncel), .txt fallback
   const candidates = [
-    path.join(getAppRoot(), 'tools', 'wad-extract.exe'),
-    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'wad-extract.exe'),
-    path.join(__dirname, 'tools', 'wad-extract.exe')
-  ];
-  return candidates.find(candidate => fs.existsSync(candidate)) || null;
-}
-
-function resolveRuntimeHashPath() {
-  const candidates = [
+    path.join(getAppRoot(), 'tools', 'hashes.game.bin'),
     path.join(getAppRoot(), 'tools', 'hashes.game.txt')
   ];
   return candidates.find(candidate => fs.existsSync(candidate) && fs.statSync(candidate).size > 0) || null;
 }
 
-function resolveWadMakePath() {
-  const candidates = [
-    path.join(getAppRoot(), 'tools', 'wad-make.exe'),
-    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'wad-make.exe'),
-    path.join(__dirname, 'tools', 'wad-make.exe')
-  ];
-  return candidates.find(candidate => fs.existsSync(candidate)) || null;
-}
 
-function packFolderToWad(folderPath, targetWadPath) {
-  const wadMake = resolveWadMakePath();
-  if (!wadMake) throw new Error('wad-make.exe aracÃƒâ€Ã‚± bulunamadÃƒâ€Ã‚±.');
-  const { execFileSync } = require('child_process');
-  execFileSync(wadMake, [folderPath, targetWadPath], { windowsHide: true, stdio: 'ignore' });
-  return targetWadPath;
-}
 
 function resolveOrPackWadFiles(source, tempDir) {
   const wadFiles = [];
   
-  // 1. Look for WAD folder
+  // 1. WAD alt klasorunde ara (.wad veya .wad.client klasor/dosya)
   const wadDir = path.join(source, 'WAD');
   if (fs.existsSync(wadDir) && fs.statSync(wadDir).isDirectory()) {
     for (const entry of fs.readdirSync(wadDir, { withFileTypes: true })) {
       const full = path.join(wadDir, entry.name);
-      if (entry.isFile() && (/\.wad\.client$/i.test(entry.name) || /\.wad$/i.test(entry.name))) {
+      if (/\.wad(?:\.client)?$/i.test(entry.name)) {
         wadFiles.push(full);
-      } else if (entry.isDirectory() && (/\.wad\.client$/i.test(entry.name) || /\.wad$/i.test(entry.name))) {
-        // Unpacked folder format (like zed.wad.client folder) -> pack to wad
-        const cleanName = entry.name.replace(/\.wad(?:\.client)?$/i, '');
-        const targetWad = path.join(tempDir, `${cleanName}.wad.client`);
-        packFolderToWad(full, targetWad);
-        if (fs.existsSync(targetWad)) wadFiles.push(targetWad);
       }
     }
   }
 
-  // 2. Look for root level .wad.client files
+  // 2. Kok dizinde .wad veya .wad.client ara
   if (!wadFiles.length) {
     for (const entry of fs.readdirSync(source, { withFileTypes: true })) {
       const full = path.join(source, entry.name);
-      if (entry.isFile() && (/\.wad\.client$/i.test(entry.name) || /\.wad$/i.test(entry.name))) {
+      if (/\.wad(?:\.client)?$/i.test(entry.name)) {
         wadFiles.push(full);
       }
     }
   }
 
-  // 3. Fallback recursive search
+  // 3. Gerekirse alt klasorlerde ara (META haric)
   if (!wadFiles.length) {
     const walk = dir => {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
         if (entry.name === 'META') continue;
         const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          if (/\.wad\.client$/i.test(entry.name) || /\.wad$/i.test(entry.name)) {
-            const cleanName = entry.name.replace(/\.wad(?:\.client)?$/i, '');
-            const targetWad = path.join(tempDir, `${cleanName}.wad.client`);
-            packFolderToWad(full, targetWad);
-            if (fs.existsSync(targetWad)) wadFiles.push(targetWad);
-          } else {
-            walk(full);
-          }
-        } else if (/\.wad\.client$/i.test(entry.name) || /\.wad$/i.test(entry.name)) {
+        if (/\.wad(?:\.client)?$/i.test(entry.name)) {
           wadFiles.push(full);
+        } else if (entry.isDirectory()) {
+          walk(full);
         }
       }
     };
     walk(source);
   }
 
-  // 4. Raw assets/data folder without WAD container
-  if (!wadFiles.length) {
-    const hasData = fs.existsSync(path.join(source, 'data')) || fs.existsSync(path.join(source, 'ASSETS'));
-    if (hasData) {
-      const targetWad = path.join(tempDir, `skin.wad.client`);
-      packFolderToWad(source, targetWad);
-      if (fs.existsSync(targetWad)) wadFiles.push(targetWad);
-    }
-  }
-
   return wadFiles;
 }
 
-function resolveTopazFixerPath() {
+function resolveSkyfixerEnginePath() {
+  // Topaz Fixer v2.15 Native CLI Engine
   const candidates = [
-    path.join(getAppRoot(), 'tools', 'TopazModFixer.exe'),
-    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'TopazModFixer.exe'),
-    path.join(__dirname, 'tools', 'TopazModFixer.exe')
+    path.join(getAppRoot(), 'tools', 'topaz-engine', 'topaz-fixer-cli.exe'),
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'topaz-engine', 'topaz-fixer-cli.exe'),
+    path.join(__dirname, 'tools', 'topaz-engine', 'topaz-fixer-cli.exe'),
+    path.join(getAppRoot(), 'tools', 'skyfixer-engine-next.exe'),
   ];
-  return candidates.find(candidate => fs.existsSync(candidate)) || null;
+  return candidates.find(c => fs.existsSync(c)) || null;
 }
 
-// Skyfixer paneline gelen bazı Windows/CLI çıktıları UTF-8 yerine ANSI gibi
-// çözümlenebiliyor (ç, ö, …). Kullanıcıya göndermeden önce metni düzelt.
+function resolveLtkPatcherPath() {
+  // ltk_patcher_host.exe: Topaz v2.15 injection engine
+  const candidates = [
+    path.join(getAppRoot(), 'tools', 'ltk_patcher_host.exe'),
+    path.join(process.resourcesPath || '', 'app.asar.unpacked', 'tools', 'ltk_patcher_host.exe'),
+    path.join(__dirname, 'tools', 'ltk_patcher_host.exe'),
+  ];
+  return candidates.find(c => fs.existsSync(c)) || null;
+}
+
 function repairSkyfixerText(value) {
   let text = String(value ?? '');
-  const broken = /[ÃƒÆ’Ãƒâ€šÃƒâ€Ãƒâ€¦Ãƒâ€ ÃƒÃƒ¢Ã„Ã…]/;
+  const broken = /[ÂÃÄÅ]/;
   for (let i = 0; i < 3 && broken.test(text); i++) {
     try {
-      const bytes = Uint8Array.from([...text].map(ch => ch.charCodeAt(0) & 255));
-      const fixed = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+      const repairBytes = Uint8Array.from([...text].map(ch => ch.charCodeAt(0) & 255));
+      const fixed = new TextDecoder('utf-8', { fatal: false }).decode(repairBytes);
       if (!fixed || fixed === text || fixed.includes('\uFFFD')) break;
       text = fixed;
     } catch (_) { break; }
@@ -1159,7 +1537,7 @@ function repairSkyfixerText(value) {
   return text.replace(/TopazModFixer/gi, 'Skyfixer').replace(/Topaz/gi, 'Skyfixer');
 }
 
-function runTopazFixer(executable, configPath, cwd, onLine) {
+function runSkyfixerEngine(executable, configPath, cwd, onLine) {
   return new Promise((resolve) => {
     const child = spawn(executable, [configPath], { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '';
@@ -1170,7 +1548,8 @@ function runTopazFixer(executable, configPath, cwd, onLine) {
     };
     child.stdout.on('data', read);
     child.stderr.on('data', read);
-    child.on('error', error => resolve({ code: -1, output: `${output}\n${error.message}` }));
+    child.on('error', error => resolve({ code: -1, output: `${output}
+${error.message}` }));
     child.on('close', code => resolve({ code: code ?? -1, output }));
   });
 }
@@ -1178,23 +1557,35 @@ function runTopazFixer(executable, configPath, cwd, onLine) {
 ipcMain.handle('run-topaz-skyfixer', async (event, skinPath) => {
   const progress = (step, pct, message) => event.sender.send('skyfixer-progress', { step, pct, message: repairSkyfixerText(message) });
   try {
-    progress('validate', 5, 'Gerekli hash ve araçlar kontrol ediliyor...');
+    progress('validate', 5, 'Yerel LoL kurulumu ve gerekli motor araçları kontrol ediliyor...');
     await checkAndDownloadRequiredTools(msg => progress('validate', 10, msg));
-    if (!skinPath || typeof skinPath !== 'string' || !fs.existsSync(skinPath)) throw new Error('Skin klasörü bulunamadı.');
-    const source = path.resolve(skinPath);
-    if (!fs.statSync(source).isDirectory()) throw new Error('Skin klasörü bulunamadı.');
-    const fixer = resolveTopazFixerPath();
+    let source = skinPath && typeof skinPath === 'string' ? path.resolve(skinPath) : null;
+    if (!source || !fs.existsSync(source)) {
+      const installedDir = path.join(getUserDataDir(), 'installed');
+      if (fs.existsSync(installedDir) && skinPath) {
+        const targetBase = path.basename(skinPath).toLowerCase().replace(/\.(fantome|zip|rar|7z)$/i, '').replace(/\s*v\d+.*$/i, '').trim();
+        const entries = fs.readdirSync(installedDir, { withFileTypes: true });
+        const match = entries.find(e => e.isDirectory() && (e.name.toLowerCase().includes(targetBase) || targetBase.includes(e.name.toLowerCase())));
+        if (match) source = path.join(installedDir, match.name);
+      }
+    }
+    if (!source || !fs.existsSync(source)) throw new Error('Skin klasoru bulunamadi: ' + (skinPath || 'bos yol'));
+    if (!fs.statSync(source).isDirectory()) throw new Error('Skin yolu bir klasor olmalidir.');
+    
+    const fixer = resolveSkyfixerEnginePath();
     if (!fixer) throw new Error('Skyfixer motoru bulunamadı.');
     
-    const configDir = path.join(getUserDataDir(), 'skyfixer-config');
-    const output = path.join(getUserDataDir(), `skyfixer-output-${Date.now()}`);
-    const tempWadDir = path.join(getUserDataDir(), `skyfixer-wads-${Date.now()}`);
+    // Sistem geçici dizinini (AppData/Local/Temp) kullanarak EPERM hatalarını önle
+    const tempBase = app.getPath('temp');
+    const configDir = path.join(tempBase, 'skynix-skyfixer-config');
+    const output = path.join(tempBase, `skynix-skyfixer-output-${Date.now()}`);
+    const tempWadDir = path.join(tempBase, `skynix-skyfixer-wads-${Date.now()}`);
     const configPath = path.join(configDir, `fix-${Date.now()}.json`);
     fs.mkdirSync(configDir, { recursive: true });
     fs.mkdirSync(output, { recursive: true });
     fs.mkdirSync(tempWadDir, { recursive: true });
 
-    progress('validate', 10, 'WAD dosyaları taranıyor ve hazırlanıyor...');
+    progress('validate', 10, 'Skin WAD ve yerel veri dosyaları taranıyor...');
     const wadFiles = resolveOrPackWadFiles(source, tempWadDir);
     if (!wadFiles.length) throw new Error('Skin içinde .wad.client dosyası veya veri klasörü bulunamadı.');
 
@@ -1234,25 +1625,25 @@ ipcMain.handle('run-topaz-skyfixer', async (event, skinPath) => {
     const manifestDownloader = path.join(getAppRoot(), 'tools', 'ManifestDownloader.exe');
     const manifestPath = path.join(getAppRoot(), 'tools', 'manifests.json');
 
-    progress('backup', 15, 'Yedek hazırlanıyor...');
+    progress('backup', 15, 'Yerel güvenlik yedeği hazırlanıyor...');
     const safeName = path.basename(source).replace(/[<>:"/\\|?*]/g, '_');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backup = path.join(getUserDataDir(), 'skyfixer-backups', `${safeName}-${stamp}`);
+    const backupDir = path.join(app.getPath('userData'), 'skyfixer-backups');
+    const backup = path.join(backupDir, `${safeName}-${stamp}`);
     fs.mkdirSync(path.dirname(backup), { recursive: true });
     fs.cpSync(source, backup, { recursive: true });
 
     progress('prepare', 25, `${character} için Skyfixer ayarları hazırlanıyor...`);
     const config = {
       Character: character,
-      BaseWadPath: wadFiles,
-      SkinNo: 1,
-      Output: output,
-      Folder: true,
+      SkinNo: 0,
+      InputDir: source,
+      OutputDir: output,
       GameWadPath: gameFinal,
-      ...(hashPath ? { GameHashesPath: hashPath } : {}),
-      ...(fs.existsSync(shaderPath) ? { ShaderHashesPath: shaderPath } : {}),
-      ...(fs.existsSync(manifestPath) ? { Manifest_145: manifestPath } : {}),
-      ...(fs.existsSync(manifestDownloader) ? { ManifestDownloaderPath: manifestDownloader } : {}),
+      BaseWadPath: wadFiles,
+      ShaderHashesPath: fs.existsSync(shaderPath) ? shaderPath : '',
+      ManifestDownloaderPath: fs.existsSync(manifestDownloader) ? manifestDownloader : '',
+      Manifest_145: fs.existsSync(manifestPath) ? manifestPath : '',
       VerifyHpBar: true,
       InFilePath: true,
       ClsAssets: true,
@@ -1260,33 +1651,35 @@ ipcMain.handle('run-topaz-skyfixer', async (event, skinPath) => {
       KillStaticMat: true,
       SfxEvents: true,
       FixiShape: true,
-      AllAviable: true,
+      AllAviable: false,
+      NoSkinni: true,
       Binless: false,
-      NoSkinni: false,
-      SkipCheckup: false
+      SkipCheckup: false,
+      Apply1617BinConvertion: true,
+      HashesGameBinPath: hashPath || path.join(getAppRoot(), 'tools', 'topaz-engine', 'hashes.game.bin')
     };
     fs.writeFileSync(configPath, JSON.stringify(config, null, 2));
     progress('fix', 35, `${character} için Skyfixer motoru çalıştırılıyor...`);
-    const result = await runTopazFixer(fixer, configPath, path.dirname(fixer), line => {
+    const result = await runSkyfixerEngine(fixer, configPath, path.dirname(fixer), line => {
       event.sender.send('skyfixer-progress', { step: 'fix-log', pct: 55, message: repairSkyfixerText(line) });
     });
     if (result.code !== 0) throw new Error(`Skyfixer başarısız oldu (kod ${result.code}). ${result.output.slice(-500)}`);
     const outputEntries = fs.existsSync(output) ? fs.readdirSync(output) : [];
     if (!outputEntries.length) throw new Error('Skyfixer çıktı üretmedi.');
-    progress('package', 86, 'Skyfixer çıktısı WAD/META skin formatına hazırlanıyor...');
-    const stage = path.join(getUserDataDir(), `skyfixer-stage-${Date.now()}`);
+    progress('package', 86, 'Yerel onarım çıktısı WAD/META skin formatına paketleniyor...');
+    const stage = path.join(app.getPath('temp'), `skynix-skyfixer-stage-${Date.now()}`);
     const stageMeta = path.join(stage, 'META');
     const stageWad = path.join(stage, 'WAD', path.basename(wadFiles[0]));
     fs.mkdirSync(stageWad, { recursive: true });
     if (fs.existsSync(path.join(backup, 'META'))) fs.cpSync(path.join(backup, 'META'), stageMeta, { recursive: true });
     else fs.mkdirSync(stageMeta, { recursive: true });
     for (const entry of outputEntries) fs.cpSync(path.join(output, entry), path.join(stageWad, entry), { recursive: true });
-    fs.writeFileSync(path.join(stageMeta, 'details.json'), JSON.stringify({ Priority: 10, override_: false, InnerPath: '0', Random: false, Layers: [{ Name: 'base', Priority: 1, folder_name: 'WAD', is_active: false, Description: null }], layerss: 'None' }, null, 2));
+    fs.writeFileSync(path.join(stageMeta, 'details.json'), JSON.stringify({ Priority: 10, override_: false, InnerPath: '0', check_up: 2, Random: false, Layers: [{ Name: 'base', Priority: 1, folder_name: 'WAD', is_active: false, Description: null }], layerss: 'None' }, null, 2));
     if (!fs.existsSync(path.join(stageMeta, 'info.json'))) fs.writeFileSync(path.join(stageMeta, 'info.json'), JSON.stringify({ Author: 'Skyfixer', Name: path.basename(source), Version: '1.0.0' }, null, 2));
-    progress('replace', 93, 'Düzeltilmiş skin eski skinin yerine aktarılıyor...');
+    progress('replace', 93, 'Onarılmış temiz skin kütüphaneye aktarılıyor...');
     for (const entry of fs.readdirSync(source)) fs.rmSync(path.join(source, entry), { recursive: true, force: true });
     for (const entry of fs.readdirSync(stage)) fs.cpSync(path.join(stage, entry), path.join(source, entry), { recursive: true });
-    progress('archive', 97, 'Yeni duzeltilmis .fantome paketi olusturuluyor...');
+    progress('archive', 97, 'Yeni onarılmış .fantome paketi oluşturuluyor...');
     const fixedArchive = path.join(path.dirname(source), `${path.basename(source)}.fantome`);
     const staleArchives = [
       fixedArchive,
@@ -1301,7 +1694,7 @@ ipcMain.handle('run-topaz-skyfixer', async (event, skinPath) => {
     fixedZip.addLocalFolder(source);
     fixedZip.writeZip(fixedArchive);
     const fixTimestamp = new Date().toISOString();
-    const report = { version: 3, mode: 'topaz-cli', source, backup, character, output: stage, fixedArchive, config, fixed: true, fixedAt: fixTimestamp };
+    const report = { version: 3, mode: 'skyfixer-local', source, backup, character, output: stage, fixedArchive, config, fixed: true, fixedAt: fixTimestamp };
     fs.writeFileSync(path.join(backup, 'skyfixer-report.json'), JSON.stringify(report, null, 2));
     try {
       fs.writeFileSync(path.join(source, 'skyfixer-info.json'), JSON.stringify({ fixed: true, fixedAt: fixTimestamp, version: '1.0.3', character }, null, 2));
@@ -1310,7 +1703,7 @@ ipcMain.handle('run-topaz-skyfixer', async (event, skinPath) => {
     try { fs.rmSync(stage, { recursive: true, force: true }); } catch (_) {}
     try { fs.rmSync(tempWadDir, { recursive: true, force: true }); } catch (_) {}
     try { fs.rmSync(configPath, { force: true }); } catch (_) {}
-    progress('complete', 100, 'Skyfixer tamamlandı: tüm seçili düzeltmeler uygulandı.');
+    progress('complete', 100, 'Skyfixer Yerel Onarım başarıyla tamamlandı: Skin oyuna hazır!');
     return { ok: true, report };
   } catch (error) {
     console.error('[Skyfixer] Motor hatası:', error);
@@ -1507,12 +1900,10 @@ ipcMain.handle('find-db-skin-file', async (event, data) => {
 
   // index.json üzerinden eşleşen numaralarÃƒâ€Ã‚± al
   if (indexData && indexData.champions && champId) {
-    const champEntry = indexData.champions[champId] ||
-      Object.values(Object.fromEntries(
-        Object.entries(indexData.champions).filter(([k]) =>
-          k.toLowerCase() === champId.toLowerCase()
-        )
-      ))[0];
+    const champEntry = indexData.champions[champId] || Object.values(indexData.champions).find(entry => {
+      const values = [entry.id, entry.alias, entry.name].map(value => String(value || "").toLowerCase());
+      return values.includes(String(champId).toLowerCase()) || (champKey && values.includes(String(champKey).toLowerCase()));
+    });
 
     if (champEntry) {
       if (champEntry.skins) {
@@ -1591,10 +1982,10 @@ ipcMain.handle('find-db-skin-file', async (event, data) => {
     // champId ile ya da champKey üzerinden champion entry bul
     let champEntry = null;
     if (champId) {
-      champEntry = indexData.champions[champId] ||
-        Object.values(indexData.champions).find((_, i) =>
-          Object.keys(indexData.champions)[i].toLowerCase() === champId.toLowerCase()
-        );
+      champEntry = indexData.champions[champId] || Object.values(indexData.champions).find(entry => {
+        const values = [entry.id, entry.alias, entry.name].map(value => String(value || "").toLowerCase());
+        return values.includes(String(champId).toLowerCase()) || (champKey && values.includes(String(champKey).toLowerCase()));
+      });
     }
     // champId ile bulunamadÃƒâ€Ã‚±ysa champKey'e göre ara (bazÃƒâ€Ã‚± kayÃƒâ€Ã‚±tlarda key sayÃƒâ€Ã‚±sal olabilir)
     if (!champEntry && champKey) {
@@ -1640,7 +2031,8 @@ ipcMain.handle('find-db-skin-file', async (event, data) => {
     const fileKey = fileName.replace(/\.zip$/i, '');
     const fileUrls = [
       `${RAW_BASE}/${champKey}/${fileKey}/${fileName}`,
-      `${RAW_BASE}/${champKey}/${fileName}`
+      `${RAW_BASE}/${champKey}/${fileName}`,
+      `https://existye4t.github.io/lol-skin-finder/fantome/${fileKey}.fantome`
     ];
     if (parentSkinNum !== null && !Number.isNaN(parentSkinNum)) {
       const parentKey = `${champKey}${String(parentSkinNum).padStart(3, '0')}`;
@@ -2169,6 +2561,71 @@ ipcMain.handle('clear-installed-skins', async () => {
 });
 
 // Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ INSTALLED SÃƒâ€Ã‚°LÃƒâ€Ã‚°CÃƒâ€Ã‚° IPC (TAM TEMÃƒâ€Ã‚°ZLÃƒâ€Ã‚°K) Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
+// ── TÜM UYGULAMA VERİLERİNİ & APPDATA SIFIRLAMA (FACTORY RESET) ──────────
+ipcMain.handle('clear-all-app-data', async () => {
+  try {
+    const { session } = require('electron');
+    if (session && session.defaultSession) {
+      try { await session.defaultSession.clearStorageData(); } catch (_) {}
+      try { await session.defaultSession.clearCache(); } catch (_) {}
+    }
+
+    // Uygulama klasörünü kesinlikle temizleme. Geliştirme modunda
+    // getUserDataDir() proje kökünü döndürür; kökü hedeflemek tools,
+    // profiles ve overlay yapılandırmasını bozuyordu.
+    const userDataPath = app.getPath('userData');
+    const targetDirs = [
+      path.join(getUserDataDir(), 'installed'),
+      path.join(getUserDataDir(), 'store-installed'),
+      path.join(getUserDataDir(), 'skyfixer-backups'),
+      path.join(getUserDataDir(), 'skyfixer-config'),
+      path.join(getUserDataDir(), 'selected-overlay-mods'),
+      path.join(getUserDataDir(), 'champion-defaults'),
+      path.join(getUserDataDir(), 'temp_skin_extract'),
+      path.join(userDataPath, 'Cache'),
+      path.join(userDataPath, 'GPUCache'),
+      path.join(userDataPath, 'Code Cache')
+    ];
+
+    for (const dir of targetDirs) {
+      if (!fs.existsSync(dir)) continue;
+      try {
+        const entries = fs.readdirSync(dir);
+        for (const e of entries) {
+          if (e.toLowerCase() === 'tools') continue;
+          if (e.toLowerCase().endsWith('.exe') || e.toLowerCase().endsWith('.dll')) continue;
+          const fp = path.join(dir, e);
+          try { fs.rmSync(fp, { recursive: true, force: true }); } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    // Mod başlatma anahtarı ve son overlay kaydı korunur; yalnızca hata
+    // günlüğü gibi geçici dosyayı temizle.
+    const singleFiles = [
+      path.join(getAppRoot(), 'mod-hata.txt')
+    ];
+    for (const f of singleFiles) {
+      try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (_) {}
+    }
+
+    // Temizlik sonrası gerekli temel çalışma alanlarını hemen yeniden oluştur
+    const installedDir = path.join(getUserDataDir(), 'installed');
+    const profilesDir = path.join(getUserDataDir(), 'profiles', 'Default Profile');
+    const configPath = path.join(getUserDataDir(), 'profiles', 'Default Profile.config');
+    [installedDir, profilesDir, path.dirname(configPath)].forEach(d => {
+      try { if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true }); } catch (_) {}
+    });
+    try { if (!fs.existsSync(configPath)) fs.writeFileSync(configPath, ''); } catch (_) {}
+
+    console.log('[FactoryReset] Tüm uygulama verileri temizlendi ve temel profiller yeniden oluşturuldu.');
+    return { success: true, message: 'Tüm uygulama verileri temizlendi.' };
+  } catch (err) {
+    console.error('[FactoryReset] Hata:', err);
+    return { success: false, error: err.message };
+  }
+});
+
 ipcMain.handle('delete-installed-skin', async (event, skinPath) => {
   try {
     let cleanName = '';
@@ -2259,12 +2716,14 @@ ipcMain.handle('stop-cslol-skin', async () => {
 
 // Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬ CANLI LOGLU VE GÃƒÆ’Ã…â€œVENLÃƒâ€Ã‚° MOD MOTORU Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬Ãƒ¢Ã¢â‚¬Ã¢â€š¬
 ipcMain.handle('run-cslol-skin', async (event, data) => {
-  if (overlayOperationInProgress) {
+  // prepareOnly calls (import only, no overlay) never block on the mutex so
+  // multiple skins can be prepared back-to-back without false "busy" errors.
+  if (!data.prepareOnly && overlayOperationInProgress) {
     return { success: false, busy: true, message: 'Skin işlemi zaten devam ediyor.' };
   }
-  overlayOperationInProgress = true;
+  if (!data.prepareOnly) overlayOperationInProgress = true;
   return new Promise(async (resolve) => {
-    const finish = (result) => { overlayOperationInProgress = false; resolve(result); };
+    const finish = (result) => { if (!data.prepareOnly) overlayOperationInProgress = false; resolve(result); };
     const { skinPath, lolExePath } = data;
 
     const sendLog = (msg) => {
@@ -2292,12 +2751,19 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
     const profileDir = path.join(getUserDataDir(), 'profiles', 'Default Profile');
     const configFilePath = path.join(getUserDataDir(), 'profiles', 'Default Profile.config');
 
-    [installedDir, profileDir, path.dirname(configFilePath)].forEach(d => {
-      if (!fs.existsSync(d)) fs.mkdirSync(d, { recursive: true });
-    });
-    if (!fs.existsSync(configFilePath)) fs.writeFileSync(configFilePath, '');
+    // Klasörleri async oluştur — main process'i bloklamaz
+    await Promise.all([installedDir, profileDir, path.dirname(configFilePath)].map(d =>
+      fs.promises.mkdir(d, { recursive: true }).catch(() => {})
+    ));
+    try {
+      await fs.promises.access(configFilePath);
+    } catch (_) {
+      await fs.promises.writeFile(configFilePath, '').catch(() => {});
+    }
 
-    const isDirectory = fs.existsSync(skinPath) && fs.statSync(skinPath).isDirectory();
+    let skinStat;
+    try { skinStat = await fs.promises.stat(skinPath); } catch (_) {}
+    const isDirectory = !!(skinStat && skinStat.isDirectory());
     let modFolderName;
 
     if (isDirectory) {
@@ -2308,15 +2774,23 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
 
     const targetSkinDir = path.join(installedDir, modFolderName);
     // Klasör mü kontrolü yap (ENOTDIR önleme)
-    const targetIsDirectory = fs.existsSync(targetSkinDir) && fs.statSync(targetSkinDir).isDirectory();
+    let targetStat;
+    try { targetStat = await fs.promises.stat(targetSkinDir); } catch (_) {}
+    const targetIsDirectory = !!(targetStat && targetStat.isDirectory());
     let isFolderEmpty = true;
     let hasUsableImportedMod = false;
     if (targetIsDirectory) {
       try {
-        isFolderEmpty = fs.readdirSync(targetSkinDir).length === 0;
+        const entries = await fs.promises.readdir(targetSkinDir);
+        isFolderEmpty = entries.length === 0;
         const wadDir = path.join(targetSkinDir, 'WAD');
         const metaFile = path.join(targetSkinDir, 'META', 'info.json');
-        hasUsableImportedMod = fs.existsSync(wadDir) && fs.statSync(wadDir).isDirectory() && fs.readdirSync(wadDir).length > 0 && fs.existsSync(metaFile);
+        let wadStat; try { wadStat = await fs.promises.stat(wadDir); } catch (_) {}
+        if (wadStat && wadStat.isDirectory()) {
+          const wadEntries = await fs.promises.readdir(wadDir).catch(() => []);
+          let metaOk; try { await fs.promises.access(metaFile); metaOk = true; } catch (_) { metaOk = false; }
+          hasUsableImportedMod = wadEntries.length > 0 && metaOk;
+        }
       } catch (_) { isFolderEmpty = true; }
     }
 
@@ -2331,7 +2805,7 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
     if (isDirectory && skinPath !== targetSkinDir) {
       try {
         const sourceKey = path.resolve(skinPath);
-        const sourceSignature = getDirectorySignature(skinPath);
+        const sourceSignature = await getDirectorySignature(skinPath);
         let copyCache = {};
         try { if (fs.existsSync(sourceCopyCachePath)) copyCache = JSON.parse(fs.readFileSync(sourceCopyCachePath, 'utf8')) || {}; } catch (_) { copyCache = {}; }
         const canReuseCopy = targetIsDirectory && copyCache[sourceKey] === sourceSignature;
@@ -2355,10 +2829,45 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
 
     const startOverlayProcess = () => {
       try {
+        const patcherHostPath = resolvePatcherHostPath();
         const logFilePath = path.join(getUserDataDir(), 'mod-hata.txt');
         const logFile = fs.openSync(logFilePath, 'w');
-        activeModProcess = spawn(cliPath, ['runoverlay', profileDir, configFilePath, `--game:${gameDir}`, '--opts:none'], { cwd: toolsDir, detached: false, windowsHide: true, stdio: ['pipe', logFile, logFile] });
-        sendLog(`[BAŞARILI] cslol-dll.dll bağlandı! Oyuna girebilirsin.`);
+
+        if (patcherHostPath) {
+          // ltk_patcher_host.exe — line protocol ile kullan (skin0/default skin izni için flags 4)
+          const overlayDir = profileDir.endsWith('\\') ? profileDir : profileDir + '\\';
+          activeModProcess = spawn(patcherHostPath, [], {
+            cwd: toolsDir, detached: false, windowsHide: true,
+            stdio: ['pipe', logFile, logFile]
+          });
+          // Line protocol: config komutlarını stdin'e gönder
+          activeModProcess.stdin.write('config loglevel 16\n');
+          activeModProcess.stdin.write('config flags 4\n');      // skin0 (default skin) izni
+          activeModProcess.stdin.write(`config prefix ${overlayDir}\n`);
+          activeModProcess.stdin.write('start scan\n');
+        } else {
+          // Fallback: mod-tools.exe ile çalış
+          const runnerArgs = ['runoverlay', profileDir, configFilePath, `--game:${gameDir}`, '--opts:none'];
+          activeModProcess = spawn(cliPath, runnerArgs, {
+            cwd: toolsDir, detached: false, windowsHide: true,
+            stdio: ['pipe', logFile, logFile]
+          });
+        }
+
+        activeModProcess.on('exit', (code) => {
+          if (code !== 0 && code !== null) {
+            try {
+              const errLog = fs.existsSync(logFilePath) ? fs.readFileSync(logFilePath, 'utf8') : '';
+              if (errLog.includes('SetWindowsHookEx failed')) {
+                sendLog('[HATA] Oyun kancası kurulamadı. Lütfen oyunu ve Skynix Manager\'ı yeniden başlatın.');
+                if (mainWindow && !mainWindow.isDestroyed()) {
+                  mainWindow.webContents.send('cslol-log', '[HATA] Oyun kancası kurulamadı. Lütfen oyunu ve Skynix Manager\'ı yeniden başlatın.');
+                }
+              }
+            } catch (_) {}
+          }
+        });
+        sendLog(`[BAŞARILI] Mod motoru bağlandı! Oyuna girebilirsin.`);
         finish({ success: true, message: 'Mod oyuna başarıyla bağlandı!' });
       } catch (spawnErr) {
         sendLog(`[ÇALIŞTIRMA HATASI] ${spawnErr.message}`);
@@ -2366,14 +2875,15 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
       }
     };
 
-    const executeOverlay = (retryCount = 0) => {
+    const executeOverlay = async (retryCount = 0) => {
       if (preparedOverlayKey === overlayKey && fs.existsSync(profileDir)) {
         sendLog('[CACHE] Hazırlanmış overlay yeniden kullanılıyor...');
         startOverlayProcess();
         return;
       }
-      // 1) Yalnızca bu uygulamaya ait aktif süreci durdur; diğer mod araçlarına dokunma.
-      stopActiveModProcess();
+      // 1) Aktif süreçleri durdur ve dosya kilitlerinin kalkmasını bekle
+      await stopActiveModProcess();
+      await new Promise(r => setTimeout(r, 100));
 
       // 2) Profile klasörünü temizle
       try {
@@ -2387,42 +2897,59 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
 
       sendLog(`[OVERLAY] Profile overlay oluşturuluyor (${effectiveFolderName})...`);
       let overlayInputDir = installedDir;
+      var stagedModNames = [];
       if (data.allMods && Array.isArray(data.modNames) && data.modNames.length > 0) {
-        const selectedModsDir = path.join(getUserDataDir(), 'selected-overlay-mods');
-        const stagingDir = selectedModsDir + '.tmp';
         const storeInstalledDir = path.join(getUserDataDir(), 'store-installed');
-        var stagedModNames = [];
-        try {
-          if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
-          fs.mkdirSync(stagingDir, { recursive: true });
-          for (const modName of [...new Set(data.modNames)]) {
-            const safeName = String(modName || '').replace(/[\\/]/g, '');
-            if (!safeName || safeName === '.' || safeName === '..') continue;
-            const installedMod = path.join(installedDir, safeName);
-            const storeMod = path.join(storeInstalledDir, safeName);
-            let sourceMod = fs.existsSync(installedMod) ? installedMod : storeMod;
-            if (!fs.existsSync(sourceMod)) {
-              for (const root of [installedDir, storeInstalledDir]) {
-                try {
-                  const match = fs.readdirSync(root, { withFileTypes: true }).find(entry => entry.isDirectory() && entry.name.toLowerCase() === safeName.toLowerCase());
-                  if (match) { sourceMod = path.join(root, match.name); break; }
-                } catch (_) {}
-              }
+        // Verify which mod folders actually exist (check installed/ then store-installed/)
+        for (const modName of [...new Set(data.modNames)]) {
+          const safeName = String(modName || '').replace(/[\\\/]/g, '');
+          if (!safeName || safeName === '.' || safeName === '..') continue;
+          const installedMod = path.join(installedDir, safeName);
+          const storeMod = path.join(storeInstalledDir, safeName);
+          let sourceMod = fs.existsSync(installedMod) ? installedMod : (fs.existsSync(storeMod) ? storeMod : null);
+          if (!sourceMod) {
+            // Case-insensitive fallback search
+            for (const root of [installedDir, storeInstalledDir]) {
+              try {
+                const match = fs.readdirSync(root, { withFileTypes: true }).find(e => e.isDirectory() && e.name.toLowerCase() === safeName.toLowerCase());
+                if (match) { sourceMod = path.join(root, match.name); break; }
+              } catch (_) {}
             }
-            const targetMod = path.join(stagingDir, safeName);
-            if (fs.existsSync(sourceMod) && fs.statSync(sourceMod).isDirectory()) {
-              fs.cpSync(sourceMod, targetMod, { recursive: true });
-              stagedModNames.push(safeName);
-            } else sendLog(`[OVERLAY] Seçili mod klasörü bulunamadı: ${safeName}`);
           }
-          if (fs.existsSync(selectedModsDir)) fs.rmSync(selectedModsDir, { recursive: true, force: true });
-          fs.renameSync(stagingDir, selectedModsDir);
-          overlayInputDir = selectedModsDir;
-        } catch (stageErr) {
-          sendLog(`[OVERLAY] Seçili modlar hazırlanamadı: ${stageErr.message}`);
+          if (sourceMod && fs.existsSync(sourceMod)) {
+            // If found in store-installed, copy to installed so mkoverlay can see it
+            if (!fs.existsSync(installedMod) && sourceMod.startsWith(storeInstalledDir)) {
+              try { fs.cpSync(sourceMod, installedMod, { recursive: true }); } catch (_) {}
+            }
+            stagedModNames.push(safeName);
+          } else {
+            sendLog(`[OVERLAY] Seçili mod klasörü bulunamadı: ${safeName}`);
+          }
+        }
+        // overlayInputDir stays as installedDir — cslol handles --mods: filtering natively
+      }
+      // 1. Game klasörünün doğruluğunu garanti et
+      const verifiedGame = verifyGameFolder(gameDir);
+      if (!verifiedGame) {
+        sendLog(`[HATA] League of Legends oyun klasörü bulunamadı: ${gameDir}`);
+        finish({
+          success: false,
+          message: "League of Legends oyun klasörü doğrulanamadı! Lütfen Ayarlar menüsünden oyununuzu (LeagueClient.exe) seçin."
+        });
+        return;
+      }
+
+      // 2. data.allMods için tüm mod klasörlerinin WAD ve META yapısını doğrula
+      if (data.allMods && stagedModNames.length > 0) {
+        for (const mName of stagedModNames) {
+          const mPath = path.join(installedDir, mName);
+          if (fs.existsSync(mPath) && fs.statSync(mPath).isDirectory()) {
+            try { await ensureWadStructure(mPath, verifiedGame, cliPath); } catch (_) {}
+          }
         }
       }
-      const mkOverlayArgs = ['mkoverlay', overlayInputDir, profileDir, `--game:${gameDir}`, '--noTFT', '--ignoreConflict'];
+
+      const mkOverlayArgs = ['mkoverlay', overlayInputDir, profileDir, `--game:${verifiedGame}`, '--noTFT', '--ignoreConflict'];
       if (data.allMods) {
         const selectedNames = [...new Set((stagedModNames || data.modNames || []).map(name => String(name).replace(/[\\/]/g, '')))].filter(Boolean);
         if (!selectedNames.length) {
@@ -2436,31 +2963,73 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
 
       execFile(cliPath, mkOverlayArgs, { cwd: toolsDir, windowsHide: true, timeout: 0, maxBuffer: 8 * 1024 * 1024 }, (mkErr, mkStdout, mkStderr) => {
         if (mkErr) {
-          const errStr = (mkStderr || mkErr.message).toString();
-          if (retryCount < 2 && (errStr.includes('file.error') || errStr.includes('kullanıldığından') || errStr.includes('locked'))) {
-            cleanupLingeringToolProcesses();
-            sendLog(`[OVERLAY UYARISI] Dosya kilitli, 600ms sonra tekrar deneniyor (${retryCount + 1}/2)...`);
-            setTimeout(() => executeOverlay(retryCount + 1), 600);
+          // mkErr.message = "Command failed: /path/to/mod-tools.exe ..." — strip that prefix, use stderr if available
+          const rawMsg = mkStderr ? mkStderr.toString() : mkErr.message.toString().replace(/^Command failed:[^\r\n]*[\r\n]*/i, '').trim() || mkErr.message.toString();
+          const errStr = rawMsg;
+          if (retryCount < 2) {
+            sendLog(`[OVERLAY UYARISI] Mod birleştirme hazırlanıyor, yeniden deneniyor (${retryCount + 1}/2)...`);
+            cleanupLingeringToolProcesses().then(() => {
+              setTimeout(() => executeOverlay(retryCount + 1), 600);
+            });
             return;
           }
-          sendLog(`[OVERLAY HATASI] ${errStr}`);
-          finish({ success: false, message: `Overlay Hatası: ${errStr}` });
+          let cleanErrMsg = 'Overlay oluşturulamadı.';
+          if (errStr.includes('Not a valid Game folder')) {
+            cleanErrMsg = 'League of Legends oyun klasörü geçersiz. Lütfen Ayarlar menüsünden LeagueClient.exe yolunu seçin.';
+          } else if (errStr.includes('error:')) {
+            const m = errStr.match(/error:\s*([^\r\n]+)/i);
+            cleanErrMsg = m ? m[1].trim() : 'Mod motoru bir hatayla karşılaştı.';
+          } else {
+            cleanErrMsg = errStr.replace(/backtrace:[\s\S]*?error:/i, '').trim() || errStr;
+          }
+          sendLog(`[OVERLAY HATASI] ${cleanErrMsg}`);
+          finish({ success: false, message: cleanErrMsg });
           return;
         }
 
         preparedOverlayKey = overlayKey; try { fs.writeFileSync(preparedOverlayKeyFile, overlayKey, "utf8"); } catch (_) {}
-        sendLog(`[DLL HOOK] cslol-dll.dll enjekte ediliyor ve oyuna bağlanıyor...`);
+        sendLog(`[DLL HOOK] Mod motoru enjekte ediliyor ve oyuna bağlanıyor...`);
 
         try {
+          const patcherHostPath = resolvePatcherHostPath();
           const logFilePath = path.join(getUserDataDir(), 'mod-hata.txt');
           const logFile = fs.openSync(logFilePath, 'w');
 
-          activeModProcess = spawn(cliPath, [
-            'runoverlay', profileDir, configFilePath,
-            `--game:${gameDir}`, '--opts:none'
-          ], { cwd: toolsDir, detached: false, windowsHide: true, stdio: ['pipe', logFile, logFile] });
+          if (patcherHostPath) {
+            // ltk_patcher_host.exe — line protocol ile kullan (skin0/default skin izni için flags 4)
+            const overlayDir = profileDir.endsWith('\\') ? profileDir : profileDir + '\\';
+            activeModProcess = spawn(patcherHostPath, [], {
+              cwd: toolsDir, detached: false, windowsHide: true,
+              stdio: ['pipe', logFile, logFile]
+            });
+            // Line protocol: config komutlarını stdin'e gönder
+            activeModProcess.stdin.write('config loglevel 16\n');
+            activeModProcess.stdin.write('config flags 4\n');      // skin0 (default skin) izni
+            activeModProcess.stdin.write(`config prefix ${overlayDir}\n`);
+            activeModProcess.stdin.write('start scan\n');
+          } else {
+            // Fallback: mod-tools.exe ile çalış
+            const runnerArgs = ['runoverlay', profileDir, configFilePath, `--game:${gameDir}`, '--opts:none'];
+            activeModProcess = spawn(cliPath, runnerArgs, {
+              cwd: toolsDir, detached: false, windowsHide: true,
+              stdio: ['pipe', logFile, logFile]
+            });
+          }
 
-          sendLog(`[BAŞARILI] cslol-dll.dll bağlandı! Oyuna girebilirsin.`);
+          activeModProcess.on('exit', (code) => {
+            if (code !== 0 && code !== null) {
+              try {
+                const errLog = fs.existsSync(logFilePath) ? fs.readFileSync(logFilePath, 'utf8') : '';
+                if (errLog.includes('SetWindowsHookEx failed')) {
+                  sendLog('[HATA] Oyun kancası kurulamadı. Lütfen oyunu ve Skynix Manager\'ı yeniden başlatın.');
+                  if (mainWindow && !mainWindow.isDestroyed()) {
+                    mainWindow.webContents.send('cslol-log', '[HATA] Oyun kancası kurulamadı. Lütfen oyunu ve Skynix Manager\'ı yeniden başlatın.');
+                  }
+                }
+              } catch (_) {}
+            }
+          });
+          sendLog(`[BAŞARILI] Mod motoru bağlandı! Oyuna girebilirsin.`);
           finish({ success: true, message: 'Mod oyuna başarıyla bağlandı!' });
         } catch (spawnErr) {
           sendLog(`[ÇALIŞTIRMA HATASI] ${spawnErr.message}`);
@@ -2471,31 +3040,44 @@ ipcMain.handle('run-cslol-skin', async (event, data) => {
 
     if (needsImport) {
       sendLog(`[İÇE AKTARMA] Skin paketi installed/ klasörüne çıkartılıyor...`);
-      if (fs.existsSync(targetSkinDir) && !fs.statSync(targetSkinDir).isDirectory()) {
-        try { fs.unlinkSync(targetSkinDir); } catch (_) {}
+      
+      // Temizleme: Eski dizin veya .tmp dosyalarını kaldır
+      try {
+        if (fs.existsSync(targetSkinDir)) fs.rmSync(targetSkinDir, { recursive: true, force: true });
+        if (fs.existsSync(targetSkinDir + '.tmp')) fs.rmSync(targetSkinDir + '.tmp', { recursive: true, force: true });
+        if (fs.existsSync(targetSkinDir + '.tmp.tmp')) fs.rmSync(targetSkinDir + '.tmp.tmp', { recursive: true, force: true });
+      } catch (_) {}
+      
+      // 1. ADIM: Doğrudan ZIP çıkartma — atlandı.
+      // mod-tools import komutu kullanılıyor (LTK ile aynı davranış).
+      // Bu sayede WAD dosyaları oyunun hash tablosu üzerinden normalize edilir
+      // ve skeleton/mesh path'leri doğru şekilde çözümlenir.
+      let directExtractSuccess = false;
+
+      // 2. ADIM: Yedek CLI Mod Araçları İçe Aktarma
+      if (!directExtractSuccess) {
+        if (!fs.existsSync(targetSkinDir)) fs.mkdirSync(targetSkinDir, { recursive: true });
+        const importArgs = ['import', skinPath, targetSkinDir, `--game:${gameDir}`, '--noTFT'];
+        execFile(cliPath, importArgs, { cwd: toolsDir, windowsHide: true, timeout: 0, maxBuffer: 8 * 1024 * 1024 }, (importErr, stdout, stderr) => {
+          if (importErr) {
+            sendLog(`[İÇE AKTARMA HATASI] ${stderr || importErr.message}`);
+            try { if (fs.existsSync(targetSkinDir)) fs.rmSync(targetSkinDir, { recursive: true, force: true }); } catch (_) {}
+            finish({ success: false, message: `Import Hatası: ${stderr || importErr.message}` });
+            return;
+          }
+
+          const metaDir = path.join(targetSkinDir, 'META');
+          const wadDir = path.join(targetSkinDir, 'WAD');
+          if (!fs.existsSync(metaDir)) fs.mkdirSync(metaDir, { recursive: true });
+          if (!fs.existsSync(wadDir)) fs.mkdirSync(wadDir, { recursive: true });
+          if (!fs.existsSync(path.join(metaDir, 'info.json'))) {
+            fs.writeFileSync(path.join(metaDir, 'info.json'), JSON.stringify({ author: "Herobrine", name: effectiveFolderName, version: "1.0.0" }, null, 2));
+          }
+
+          if (data.prepareOnly) finish({ success: true, modName: effectiveFolderName, message: 'Skin paketi hazırlandı.' });
+          else executeOverlay();
+        });
       }
-      if (!fs.existsSync(targetSkinDir)) fs.mkdirSync(targetSkinDir, { recursive: true });
-
-      const importArgs = ['import', skinPath, targetSkinDir, `--game:${gameDir}`, '--noTFT'];
-      execFile(cliPath, importArgs, { cwd: toolsDir, windowsHide: true, timeout: 0, maxBuffer: 8 * 1024 * 1024 }, (importErr, stdout, stderr) => {
-        if (importErr) {
-          sendLog(`[İÇE AKTARMA HATASI] ${stderr || importErr.message}`);
-          try { if (fs.existsSync(targetSkinDir)) fs.rmSync(targetSkinDir, { recursive: true, force: true }); } catch (_) {}
-          finish({ success: false, message: `Import Hatası: ${stderr || importErr.message}` });
-          return;
-        }
-
-        const metaDir = path.join(targetSkinDir, 'META');
-        const wadDir = path.join(targetSkinDir, 'WAD');
-        if (!fs.existsSync(metaDir)) fs.mkdirSync(metaDir, { recursive: true });
-        if (!fs.existsSync(wadDir)) fs.mkdirSync(wadDir, { recursive: true });
-        if (!fs.existsSync(path.join(metaDir, 'info.json'))) {
-          fs.writeFileSync(path.join(metaDir, 'info.json'), JSON.stringify({ author: "Herobrine", name: effectiveFolderName, version: "1.0.0" }, null, 2));
-        }
-
-        if (data.prepareOnly) finish({ success: true, modName: effectiveFolderName, message: 'Skin paketi hazırlandı.' });
-        else executeOverlay();
-      });
     } else {
       if (data.prepareOnly) finish({ success: true, modName: effectiveFolderName, message: 'Skin paketi hazırlandı.' });
       else executeOverlay();
@@ -2576,12 +3158,29 @@ ipcMain.handle('check-app-update', async () => {
 
 // ── OTOMATİK İNDİRME VE KURULUM MOTORU ─────────────────────────────────────────
 ipcMain.handle('download-and-install-update', async (event, data) => {
-  const downloadUrl = data?.downloadUrl;
+  let downloadUrl = data?.downloadUrl;
   if (!downloadUrl) return { success: false, message: 'İndirme bağlantısı bulunamadı.' };
+
+  // Eğer URL direkt .exe değilse GitHub Releases API'den en son setup dosyasını bul
+  if (!downloadUrl.endsWith('.exe')) {
+    try {
+      const rel = await fetch('https://api.github.com/repos/Herobrine-2/skynix-manager-/releases/latest', {
+        headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'Skynix-Manager-App' }
+      });
+      if (rel.ok) {
+        const json = await rel.json();
+        const asset = Array.isArray(json.assets) && json.assets.find(a => /setup.*\.exe$/i.test(a.name || '') || /\.exe$/i.test(a.name || ''));
+        if (asset && asset.browser_download_url) {
+          downloadUrl = asset.browser_download_url;
+        }
+      }
+    } catch (_) {}
+  }
 
   const win = BrowserWindow.getFocusedWindow() || BrowserWindow.getAllWindows()[0];
   const tempDir = app.getPath('temp');
-  const installerPath = path.join(tempDir, `Skynix-Update-${Date.now()}.exe`);
+  const installerPath = path.join(tempDir, `Skynix-Setup-Update-${Date.now()}.exe`);
+  const appExePath = process.execPath;
 
   const sendProgress = (pct, speed, downloaded, total, msg) => {
     if (win && !win.isDestroyed()) {
@@ -2597,9 +3196,11 @@ ipcMain.handle('download-and-install-update', async (event, data) => {
 
       const https = require('https');
       const http = require('http');
-      const client = targetUrl.startsWith('https') ? https : http;
+      const u = new URL(targetUrl);
+      const client = u.protocol === 'https:' ? https : http;
 
       const req = client.get(targetUrl, { headers: { 'User-Agent': 'Skynix-Manager-App' } }, (res) => {
+        // GitHub redirect (302 -> objects.githubusercontent.com)
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           return downloadFile(res.headers.location, redirectCount + 1);
         }
@@ -2619,7 +3220,7 @@ ipcMain.handle('download-and-install-update', async (event, data) => {
         res.on('data', (chunk) => {
           downloadedBytes += chunk.length;
           const now = Date.now();
-          if (now - lastReportTime >= 150) {
+          if (now - lastReportTime >= 100) {
             const timeDelta = (now - lastReportTime) / 1000;
             const bytesDelta = downloadedBytes - lastReportBytes;
             const speedBytesPerSec = timeDelta > 0 ? (bytesDelta / timeDelta) : 0;
@@ -2637,107 +3238,62 @@ ipcMain.handle('download-and-install-update', async (event, data) => {
         fileStream.on('finish', () => {
           fileStream.close(() => {
             console.log('[AutoUpdate] İndirme tamamlandı:', installerPath);
-            const confirmUpdate = dialog.showMessageBox(mainWindow, {
-              type: 'question',
-              buttons: ['Güncellemeyi Başlat', 'Daha Sonra'],
-              defaultId: 0,
-              cancelId: 1,
-              title: 'Skynix Manager Güncellemesi',
-              message: 'Yeni sürüm indirildi.',
-              detail: 'Kurulum için uygulama yeniden başlatılacak. Güncelleme şimdi başlatılsın mı?'
-            });
+            sendProgress(100, '', '', '', 'Sessiz güncelleme kuruluyor...');
 
-            confirmUpdate.then(({ response }) => {
-              if (response !== 0) {
-                fs.unlink(installerPath, () => {});
-                resolve({ success: false, canceled: true, message: 'Güncelleme daha sonra yapılacak.' });
-                return;
-              }
+            try {
+              // Tamamen sessiz, arka planda otomatik kurucu ve yeniden başlatıcı (.cmd)
+              const helperPath = path.join(tempDir, `Skynix-Silent-Update-${Date.now()}.cmd`);
+              const quote = (val) => `"${String(val).replace(/"/g, '')}"`;
+              
+              const lines = [
+                '@echo off',
+                'timeout /t 1 /nobreak >nul',
+                `start /wait "" ${quote(installerPath)} /S`,
+                'timeout /t 1 /nobreak >nul',
+                `start "" ${quote(appExePath)}`,
+                `del /q ${quote(installerPath)} >nul 2>&1`,
+                'del "%~f0" >nul 2>&1'
+              ];
+              
+              fs.writeFileSync(helperPath, lines.join('\r\n'), 'utf8');
 
-              sendProgress(100, '', '', '', 'Kurulum başlatılıyor...');
-              try {
-                // NSIS kurulumu gizli çalışır; uygulama kapandıktan sonra dosyalar güncellenir.
-                const helperPath = path.join(tempDir, `Skynix-Update-${Date.now()}.cmd`);
-                const quote = (value) => `"${String(value).replace(/"/g, '""')}"`;
-                const launchTarget = process.execPath;
-                const launchArgs = app.isPackaged
-                  ? `start "" ${quote(launchTarget)}`
-                  : `start "" ${quote(launchTarget)} ${quote(getAppRoot())}`;
-                const helper = [
-                  '@echo off',
-                  'timeout /t 2 /nobreak >nul',
-                  `start /wait "" ${quote(installerPath)} /S`,
-                  `del /q ${quote(installerPath)} >nul 2>&1`,
-                  launchArgs,
-                  'del "%~f0"'
-                ].join('\r\n');
-                fs.writeFileSync(helperPath, helper, 'utf8');
+              const child = spawn('cmd.exe', ['/c', helperPath], {
+                detached: true,
+                windowsHide: true,
+                stdio: 'ignore'
+              });
+              child.unref();
 
-                const child = spawn('cmd.exe', ['/d', '/c', helperPath], {
-                  detached: true,
-                  windowsHide: true,
-                  stdio: 'ignore'
-                });
-                child.unref();
+              setTimeout(() => {
+                isQuittingApp = true;
+                app.quit();
+              }, 600);
 
-                setTimeout(() => {
-                  isQuittingApp = true;
-                  app.quit();
-                }, 250);
-
-                resolve({ success: true, message: 'Güncelleme arka planda kuruluyor...' });
-              } catch (spawnErr) {
-                console.error('[AutoUpdate] Installer çalıştırma hatası:', spawnErr);
-                resolve({ success: false, message: 'Güncelleme başlatılamadı: ' + spawnErr.message });
-              }
-            }).catch((dialogErr) => {
-              fs.unlink(installerPath, () => {});
-              resolve({ success: false, message: 'Güncelleme onayı alınamadı: ' + dialogErr.message });
-            });
+              resolve({ success: true, message: 'Güncelleme sessizce kuruluyor, uygulama yeniden açılacak...' });
+            } catch (spawnErr) {
+              console.error('[AutoUpdate] Installer çalıştırma hatası:', spawnErr);
+              shell.openPath(installerPath);
+              setTimeout(() => {
+                isQuittingApp = true;
+                app.quit();
+              }, 1000);
+              resolve({ success: true, message: 'Kurulum başlatıldı.' });
+            }
           });
         });
 
-        fileStream.on('error', (err) => {
-          fs.unlink(installerPath, () => {});
-          resolve({ success: false, message: 'Dosya yazma hatası: ' + err.message });
+        req.on('error', (reqErr) => {
+          try { fs.unlinkSync(installerPath); } catch (_) {}
+          resolve({ success: false, message: `İndirme hatası: ${reqErr.message}` });
         });
       });
 
-      req.on('error', (err) => {
-        resolve({ success: false, message: 'Bağlantı hatası: ' + err.message });
+      req.on('error', (reqErr) => {
+        try { fs.unlinkSync(installerPath); } catch (_) {}
+        resolve({ success: false, message: `İndirme isteği başarısız: ${reqErr.message}` });
       });
     };
 
     downloadFile(downloadUrl);
   });
 });
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
